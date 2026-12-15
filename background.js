@@ -1,4 +1,4 @@
-// LeoShare background service worker (v1.2).
+// LeoShare background service worker (v1.6).
 // - Opens / focuses the transfer tab.
 // - Opens it when a LeoShare notification is clicked.
 // - Right-click "Send with LeoShare" menus (v1.2 feature 5): the worker

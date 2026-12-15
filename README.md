@@ -201,7 +201,8 @@ close then deleting the live one. That is the 5-incoming-connections-in-
 ## v1.1 features (still in)
 
 - **Contacts** — saved in `chrome.storage.local`, rename /
-  per-contact auto-accept / one-tap Connect, last seen.
+  one-tap Connect, last seen. (Per-contact auto-accept was removed
+  in v1.3 — files from any contact auto-accept.)
 - **Offline queue** — files for an offline peer are stored in this
   browser's IndexedDB, survive tab close / Chrome restart, and auto-send
   when that peer connects.
@@ -231,7 +232,7 @@ close then deleting the live one. That is the 5-incoming-connections-in-
 2. Connect by code, QR, or a contact.
 3. Drag files / a folder into the Send box, or use Choose files / folder.
 4. On the receiving device, check the preview, then tap **Accept & download**.
-   Or tick "Auto-accept files" / per-contact auto-accept to skip that step.
+   Or tick "Auto-accept files" (for devices that aren't contacts) to skip that step.
 
 Keep the LeoShare tab open on both sides until a live transfer finishes.
 Queued files wait safely on the sender — closing the tab does not lose them.
@@ -252,7 +253,7 @@ Queued files wait safely on the sender — closing the tab does not lose them.
 ## What was actually tested here
 
 - All JS passes `node --check` (background, popup, transfer, and all
-  bundled libs). Manifest is v1.2.0. Every element id the code uses was
+  bundled libs). Manifest is v1.6.0. Every element id the code uses was
   verified present in transfer.html. All script sources are local files
   that exist — no remote/CDN scripts.
 - JSZip and the QR generator were run for real in Node: a ZIP with a

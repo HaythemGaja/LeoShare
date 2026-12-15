@@ -21,7 +21,6 @@
   "name": "LeoShare \u2014 Send Files Between Browsers",
   "permissions": [
     "storage",
-    "downloads",
     "notifications",
     "tabs",
     "contextMenus"

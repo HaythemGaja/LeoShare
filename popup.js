@@ -2,7 +2,11 @@
 function makeId() {
   const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
   let s = '';
-  for (let i = 0; i < 6; i++) s += chars[Math.floor(Math.random() * chars.length)];
+  while (s.length < 6) {
+    const buf = new Uint8Array(6 - s.length);
+    crypto.getRandomValues(buf);
+    for (const b of buf) if (s.length < 6 && b < 248) s += chars[b % chars.length];
+  }
   return 'leo-' + s;
 }
 
@@ -11,7 +15,11 @@ async function getMyId() {
   if (data.leoShareId) return data.leoShareId;
   const id = makeId();
   await chrome.storage.local.set({ leoShareId: id });
-  return id;
+  // Re-read: if the transfer tab generated an id at the same moment on
+  // first run, both sides converge on the stored value instead of
+  // showing one code while the peer registers under another.
+  const again = await chrome.storage.local.get('leoShareId');
+  return again.leoShareId || id;
 }
 
 document.addEventListener('DOMContentLoaded', async () => {

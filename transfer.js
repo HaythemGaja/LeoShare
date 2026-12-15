@@ -1,4 +1,4 @@
-// LeoShare transfer page v1.2 — PeerJS (WebRTC DataChannel) file transfer.
+// LeoShare transfer page v1.6 — PeerJS (WebRTC DataChannel) file transfer.
 // Protocol over one DataConnection (per peer; multiple peers at once):
 //   {type:'hello', from, displayName}
 //   {type:'folder-meta', folder, count, files:[{name,path,size}]}
@@ -46,6 +46,7 @@ function isUsable(code) { const c = getConn(code); return !!(c && c.open); }
 // until the DataChannel opens, so files were queued as "offline" while
 // the UI said Connected.
 async function waitForOpen(code, ms) {
+  code = normaliseCode(code);
   const deadline = Date.now() + (ms || WAIT_OPEN_MS);
   while (Date.now() < deadline) {
     if (isUsable(code)) return true;
@@ -92,11 +93,25 @@ function fmtTime(ts) { try { return new Date(ts).toLocaleString(); } catch (e) {
 function makeId() {
   const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
   let s = '';
-  for (let i = 0; i < 6; i++) s += chars[Math.floor(Math.random() * chars.length)];
+  while (s.length < 6) {
+    const buf = new Uint8Array(6 - s.length);
+    crypto.getRandomValues(buf);
+    for (const b of buf) if (s.length < 6 && b < 248) s += chars[b % chars.length];
+  }
   return 'leo-' + s;
 }
 function normaliseCode(raw) {
-  let c = (raw || '').trim().toLowerCase().replace(/\s+/g, '');
+  let c = (raw || '').trim().toLowerCase();
+  if (!c) return '';
+  // Accept a pasted QR payload (leoshare://leo-xxxxxx), surrounding
+  // text, or a code typed without the hyphen (leoabc123). Prefer a
+  // hyphenated match anywhere — a bare match would hit "leoshare"
+  // itself in a QR payload.
+  const matches = c.match(/leo-?[a-z0-9]+/g) || [];
+  const pick = matches.find((x) => x.startsWith('leo-') && x.length > 4)
+    || matches.find((x) => x !== 'leoshare' && x.length > 3);
+  if (pick) return pick.startsWith('leo-') ? pick : 'leo-' + pick.slice(3);
+  c = c.replace(/\s+/g, '');
   if (!c) return '';
   if (!c.startsWith('leo-')) c = 'leo-' + c;
   return c;
@@ -106,7 +121,11 @@ async function getMyId() {
   if (data.leoShareId) return data.leoShareId;
   const id = makeId();
   await chrome.storage.local.set({ leoShareId: id });
-  return id;
+  // Re-read: if the popup generated an id at the same moment on first
+  // run, the transfer tab converges on the stored value instead of
+  // registering with PeerJS under a different code than displayed.
+  const again = await chrome.storage.local.get('leoShareId');
+  return again.leoShareId || id;
 }
 function setStatus(text, on) {
   $('statusText').textContent = text;
@@ -197,7 +216,10 @@ async function makePreview(file) {
 }
 function previewHtml(preview) {
   if (!preview) return '';
-  if (preview.kind === 'image' && preview.data) return `<div class="preview"><img src="${preview.data}" alt="preview"></div>`;
+  // preview.data comes from the remote peer — only accept the data
+  // URLs this app itself generates, and escape the attribute anyway,
+  // so a crafted file-meta cannot break out of the src attribute.
+  if (preview.kind === 'image' && typeof preview.data === 'string' && /^data:image\/(jpeg|png|gif|webp);base64,[a-z0-9+/=]+$/i.test(preview.data)) return `<div class="preview"><img src="${escapeHtml(preview.data)}" alt="preview"></div>`;
   if (preview.kind === 'text' && preview.data) return `<div class="preview"><pre>${escapeHtml(preview.data)}</pre></div>`;
   return '';
 }
@@ -279,6 +301,9 @@ function renderContacts() {
   const sel = $('sendToSelect');
   sel.querySelectorAll('option[data-contact]').forEach((o) => o.remove());
   const multi = $('multiSendList');
+  // Preserve multi-send ticks across re-renders (a hello/connect
+  // upserts a contact and re-renders — ticks must not silently vanish).
+  const checkedMulti = new Set([...multi.querySelectorAll('input:checked')].map((i) => i.value));
   multi.innerHTML = '';
   const sorted = [...contacts].sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
   if (!sorted.length) {
@@ -293,7 +318,7 @@ function renderContacts() {
     opt.textContent = (c.name || c.code) + ' (' + c.code + ')';
     sel.appendChild(opt);
     const lab = document.createElement('label');
-    lab.innerHTML = `<input type="checkbox" value="${escapeHtml(c.code)}"> ${escapeHtml(c.name || c.code)}`;
+    lab.innerHTML = `<input type="checkbox" value="${escapeHtml(c.code)}"${checkedMulti.has(c.code) ? ' checked' : ''}> ${escapeHtml(c.name || c.code)}`;
     multi.appendChild(lab);
     const row = document.createElement('div');
     row.className = 'contact-row' + (selectedContact === c.code ? ' selected' : '');
@@ -615,6 +640,8 @@ async function queueOffline(entries, targetCode) {
 }
 
 async function flushOutbox(peerCode) {
+  peerCode = normaliseCode(peerCode);
+  if (!peerCode) return;
   if (flushingFor === peerCode) return;
   const c = getConn(peerCode);
   if (!c) return;
@@ -725,9 +752,11 @@ async function buildIceServers() {
     const data = await chrome.storage.local.get('leoShareTurn');
     custom = data.leoShareTurn || null;
   } catch (e) {}
-  if (custom && custom.url && custom.username) {
+  if (custom && custom.url && custom.username && /^(turn|turns|stun):/i.test(custom.url)) {
     turnMode = 'custom TURN (' + custom.url + ')';
     servers.push({ urls: custom.url, username: custom.username, credential: custom.password || '' });
+  } else if (custom && custom.url && !/^(turn|turns|stun):/i.test(custom.url)) {
+    log('Saved TURN server "' + custom.url + '" has no turn:/turns:/stun: scheme — ignoring it (edit it in the Relay card).', 'err');
   }
   try {
     const sa = await computeStaticAuthTurn();
@@ -764,7 +793,6 @@ async function initPeer() {
   await loadHistory();
   await loadPartials();
   await renderOutbox();
-  await consumePendingSend();
   const iceServers = await buildIceServers();
   log('Relay in use: ' + turnMode);
   peer = new Peer(myId, { debug: 0, config: { iceServers } });
@@ -780,10 +808,31 @@ async function initPeer() {
     console.error(err);
     if (err.type === 'unavailable-id') {
       log('Code already in use — generating a fresh one…', 'err');
-      chrome.storage.local.remove('leoShareId').then(initPeer);
+      try { peer.destroy(); } catch (e) {}
+      chrome.storage.local.remove('leoShareId').then(() => initPeer());
     } else if (err.type === 'peer-unavailable') {
-      const target = lastConnectAttempt;
-      if (target) connectingPeers.delete(target);
+      // Bundled PeerJS 1.5.4 reports "Could not connect to peer leo-…"
+      // — parse the code from the message so concurrent connects are
+      // not misattributed to the most recent attempt. Fall back to
+      // lastConnectAttempt if the format ever changes.
+      const m = String(err.message || '').match(/leo-[a-z0-9]+/i);
+      const target = m ? m[0].toLowerCase() : lastConnectAttempt;
+      if (target) {
+        connectingPeers.delete(target);
+        // Remove the stuck half-open connection, or every later
+        // connectTo() to this peer is blocked by "already connecting".
+        const stale = conns.get(target);
+        if (stale) {
+          conns.delete(target);
+          if (conn === stale) conn = [...conns.values()].pop() || null;
+          try { stale.close(); } catch (e) {}
+        }
+        if (!conns.size) {
+          $('connectBtn').disabled = false;
+          $('disconnectBtn').disabled = true;
+        }
+        updateActiveBar();
+      }
       setStatus('That device is not online. Files for them stay queued — they will send when they come online.', false);
       log('Peer unavailable: ' + (err.message || target), 'err');
       if (target) notify(contactName(target) + ' is offline', 'That device is not online right now. Anything you send them will be queued and delivered when they come online.');
@@ -798,6 +847,10 @@ async function initPeer() {
     log('Lost signalling connection, reconnecting…', 'err');
     peer.reconnect();
   });
+  // Pick up a right-click "Send with LeoShare" only now that the Peer
+  // exists — connectTo() needs it. (It previously ran before Peer
+  // creation, so a specific-device send on a fresh tab just alerted.)
+  await consumePendingSend();
 }
 
 function attachConn(c) {
@@ -1086,6 +1139,7 @@ function onFileMeta(meta, c) {
     const peerCode = rec.fromPeer;
     if (peerCode) sendTo(peerCode, { type: 'file-decline', id: meta.id });
     partials.delete(meta.id);
+    partialDelete(meta.id).catch(() => {});
     incoming.delete(meta.id);
     el.remove();
     log('Declined ' + meta.name);
@@ -1110,6 +1164,7 @@ function acceptFile(id) {
   cancelBtn.addEventListener('click', () => {
     if (rec.fromPeer) sendTo(rec.fromPeer, { type: 'file-cancel', id });
     partials.delete(id);
+    partialDelete(id).catch(() => {});
     incoming.delete(id);
     rec.el.remove();
     log('Cancelled download of ' + rec.meta.name);
@@ -1234,11 +1289,17 @@ async function queueFiles(entries) {
   const selected = ($('sendToSelect').value || '').trim();
   const typed = normaliseCode($('peerInput').value);
   const livePeers = [...conns.keys()].filter((k) => conns.get(k).open);
+  // "Send again…" sets pendingResendTarget and immediately opens the
+  // file picker, so it is the intent for this pick — it must beat the
+  // (usually stale) code still sitting in the inputs. Always consume
+  // it here so it cannot leak into a later, unrelated send.
+  const resendTarget = pendingResendTarget ? normaliseCode(pendingResendTarget) : '';
+  pendingResendTarget = null;
   let targets = [];
-  if (multi.length) targets = multi;
+  if (resendTarget) targets = [resendTarget];
+  else if (multi.length) targets = multi;
   else if (selected) targets = [normaliseCode(selected)];
   else if (typed) targets = [typed];
-  else if (pendingResendTarget) { targets = [normaliseCode(pendingResendTarget)]; pendingResendTarget = null; }
   else if (livePeers.length === 1) targets = livePeers;
   else if (livePeers.length > 1) targets = livePeers.slice(0, 1);
 
@@ -1316,8 +1377,11 @@ function onFileAccepted(id, resumeFrom) {
   const item = sendQueue.find((x) => x.id === id);
   if (!item) return;
   item.accepted = true;
-  if (resumeFrom && resumeFrom > 0 && resumeFrom < item.file.size) {
-    item.sent = resumeFrom;
+  if (resumeFrom && resumeFrom > 0) {
+    // Cap at the file size: if the receiver already holds every byte
+    // (file-end was lost), the pump sends only file-end instead of
+    // re-sending the whole file into its existing partial.
+    item.sent = Math.min(resumeFrom, item.file.size);
     log('Resuming ' + (item.fileName || item.file.name) + ' from ' + fmtBytes(resumeFrom));
   }
   item.statusEl.textContent = 'Sending…';
@@ -1349,6 +1413,7 @@ async function pumpSendQueue() {
   const f = item.file;
   const displayName = item.fileName || f.name;
   const start = Date.now();
+  const sessionSentStart = item.sent; // resumed bytes are not this session's speed
   let ok = false;
   try {
     for (let offset = item.sent; offset < f.size; offset += CHUNK) {
@@ -1368,7 +1433,7 @@ async function pumpSendQueue() {
       const pct = (item.sent / f.size) * 100;
       item.bar.style.width = pct.toFixed(1) + '%';
       const elapsed = (Date.now() - start) / 1000;
-      const speed = elapsed > 0 ? item.sent / elapsed : 0;
+      const speed = elapsed > 0 ? (item.sent - sessionSentStart) / elapsed : 0;
       item.pctEl.textContent = `${pct.toFixed(0)}% · ${fmtBytes(item.sent)} / ${fmtBytes(f.size)} · ${fmtSpeed(speed)}`;
       if (offset % (CHUNK * 20) === 0) await new Promise((r) => setTimeout(r, 0));
     }
@@ -1484,9 +1549,10 @@ function addMessage(text, who) {
 function sendText() {
   const v = $('msgInput').value.trim();
   if (!v) return;
-  // Chat goes to the selected contact when connected to them.
-  const targetConn = (selectedContact && getConn(selectedContact) && getConn(selectedContact).open)
-    ? getConn(selectedContact) : conn;
+  // Chat goes to the selected contact. Never fall back to another
+  // connected peer — that would silently misroute the message.
+  const selConn = selectedContact ? getConn(selectedContact) : null;
+  const targetConn = selectedContact ? (selConn && selConn.open ? selConn : null) : conn;
   if (!targetConn || !targetConn.open) { alert('Not connected yet — tap a contact above first.'); return; }
   targetConn.send({ type: 'text', text: v });
   addMessage(v, 'me');
@@ -1509,6 +1575,7 @@ function showQr() {
   } catch (e) { alert('Could not make the QR code: ' + e.message); }
 }
 async function startScan() {
+  if (scanStream) return; // already scanning — a second click would leak a stream
   try {
     const video = $('scanVideo');
     scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
@@ -1546,6 +1613,12 @@ function stopScan() {
 // ---------- Wiring ----------
 document.addEventListener('DOMContentLoaded', () => {
   initPeer();
+  // Right-click "Send with LeoShare" while this tab is already open:
+  // the background worker stores a pending send and focuses this tab,
+  // so pick it up here too (initPeer only runs once, at load).
+  chrome.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes.leoSharePendingSend && changes.leoSharePendingSend.newValue) consumePendingSend();
+  });
 
   $('connectBtn').addEventListener('click', () => connectTo($('peerInput').value));
   $('peerInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') connectTo($('peerInput').value); });
@@ -1613,6 +1686,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const username = $('turnUser').value.trim();
     const password = $('turnPass').value;
     if (!url || !username) { alert('Enter the TURN server and username first — e.g. turn:global.relay.metered.ca:80 and the username Metered gave you.'); return; }
+    if (!/^(turn|turns|stun):/i.test(url)) { alert('The TURN server must start with turn:, turns: or stun: — e.g. turn:global.relay.metered.ca:80'); return; }
     await chrome.storage.local.set({ leoShareTurn: { url, username, password } });
     $('turnStatus').textContent = 'Relay: custom TURN saved — reload this tab to use it.';
     log('Custom TURN saved (' + url + '). Reload the tab for it to take effect.');
@@ -1625,8 +1699,9 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   $('flushBtn').addEventListener('click', async () => {
-    if (!conn || !conn.open) { alert('Not connected — connect to the recipient first, then queued files send automatically.'); return; }
-    await flushOutbox(conn.peer);
+    const openPeers = [...conns.values()].filter((c) => c.open).map((c) => c.peer);
+    if (!openPeers.length) { alert('Not connected — connect to the recipient first, then queued files send automatically.'); return; }
+    for (const p of openPeers) await flushOutbox(p);
   });
   $('clearDeliveredBtn').addEventListener('click', async () => {
     const all = await idbGetAll();
@@ -1659,7 +1734,11 @@ document.addEventListener('DOMContentLoaded', () => {
   dz.addEventListener('dragleave', () => dz.classList.remove('over'));
   dz.addEventListener('drop', async (e) => {
     e.preventDefault(); dz.classList.remove('over');
-    if (e.dataTransfer.files.length) await queueFiles(await filesFromDataTransfer(e.dataTransfer));
+    // Chrome reports an empty .files list for a dropped folder — the
+    // entries only exist on .items (webkitGetAsEntry), which
+    // filesFromDataTransfer walks. Guarding on .files aborted folder drops.
+    const hasFiles = e.dataTransfer.files.length || [...e.dataTransfer.items].some((i) => i.kind === 'file');
+    if (hasFiles) await queueFiles(await filesFromDataTransfer(e.dataTransfer));
   });
 
   $('sendClipBtn').addEventListener('click', () => sendClipboardText($('clipText').value));
