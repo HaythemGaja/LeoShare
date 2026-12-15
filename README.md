@@ -52,7 +52,7 @@ longer accepts it, so every TURN allocate failed.
 
 - **Staticauth TURN.** LeoShare now uses the mechanism Metered still
   documents: `staticauth.openrelay.metered.ca`, with a time-limited
-  credential computed fresh on every connect —
+  credential computed fresh on every tab load —
   username `<expiry>:leoshare`, credential
   `base64(HMAC-SHA1("openrelayprojectsecret", username))`, valid 24 h.
   The secret is Metered's own published shared value (their Nextcloud
@@ -106,7 +106,9 @@ new ICE lines will say exactly where it stops.
 - **Contacts are simple now.** Add a device once and it IS a contact —
   there is no separate "trusted" step, no Trust/Untrust buttons, no
   "Save as trusted" button, and no per-contact auto-accept toggle.
-  Connecting to a new device adds it as a contact automatically.
+  Connecting to a device from here adds it as a contact automatically.
+  A device that connects to you is not added — or trusted for auto-accept —
+  until you tap Accept on its first file (then it becomes a contact).
   Old contacts are migrated on first run (the trusted flag is dropped).
 - **Files from any contact auto-accept.** The checkbox now only covers
   devices that aren't contacts.
@@ -241,6 +243,11 @@ Queued files wait safely on the sender — closing the tab does not lose them.
 ## Privacy / limits — read this
 
 - No account, no login, no file storage on any server.
+- Your device code is the pairing secret: anyone who has it can connect
+  and offer files. A brand-new device's files prompt you first — they
+  only auto-accept once that device is one of your contacts (added when
+  you connect to them from here, or tap Accept on their first file).
+  Only share your code with devices you intend to pair with.
 - Multi-send is sequential (one peer at a time, auto-advancing), not
   simultaneous — the WebRTC connections are one at a time per send.
 - Resume works when the same file is offered again with the same id
@@ -255,16 +262,19 @@ Queued files wait safely on the sender — closing the tab does not lose them.
 
 - All JS passes `node --check` (background, popup, transfer, and all
   bundled libs). Manifest is v1.6.0. Every element id the code uses was
-  verified present in transfer.html. All script sources are local files
-  that exist — no remote/CDN scripts.
-- `node tests/run-tests.js` — 45 passed, 0 failed (Node, no dependencies):
-  pure-helper behaviour plus source-level pins for the DOM-wiring fixes.
-  Live two-browser flows remain untested here (below).
+  verified present in transfer.html and popup.html. All script sources
+  are local files that exist — no remote/CDN scripts.
+- `node tests/run-tests.js` — 54 passed, 0 failed (Node, no dependencies):
+  pure-helper behaviour, behavioural pins for the inbound-trust,
+  chunk-cap and path-sanitiser fixes, plus source-level pins for the
+  DOM-wiring fixes. Live two-browser flows remain untested here (below).
 - JSZip and the QR generator were run for real in Node: a ZIP with a
   folder structure was created and re-opened, a QR for
   `leoshare://leo-abc123` was generated, and SHA-256("hello") matched
   the known hash `2cf24dba…`.
-- **Not tested here:** there is no Chrome/Chromium on this VM, so the
+- **Not tested here:** Chrome 158 is available headless on this machine
+  and renders `transfer.html` from `file://`, but `--load-extension`
+  produces an empty page here, so the extension context did not run. The
   live two-browser flow — connecting, folder send, resume after a drop,
   multi-send, clipboard, right-click, QR scan with a camera — has **not**
   been run end-to-end. That is the device-confirmation step: install on

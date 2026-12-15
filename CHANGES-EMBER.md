@@ -377,3 +377,189 @@ non-strings, `previewHtml` SVG rejection, `fmtSpeed`) and 15 new labelled
   trade-off), and TURN allocates are likewise untested end-to-end.
 - No build step exists for this repo; nothing was built or faked. No git
   commands were run against remotes; nothing was committed.
+
+---
+
+## Third pass — targeted (appended 2026-12-15)
+
+Scope: themes only — clean-checkout buildability, README accuracy, security
+(file-transfer path traversal, pairing/auth, exported components).
+Passes 1–2 (F1–F14, G1–G16) were read and not redone. Evidence before every
+fix (fresh-copy runs, a bundled-JSZip probe, and a vm probe of the receiver
+trust path); smallest fixes; no redesign, no new features, no layout
+changes. **No removals.** Disclosed behaviour changes: a brand-new inbound
+device now prompts on its first file and becomes a contact only when the
+user taps Accept (before: connecting/hello silently made it a contact
+whose files auto-accepted); clipboard text from a non-contact no longer
+auto-copies to the OS clipboard (still in the box/history, Copy button
+unchanged); ZIP entry paths and download names are sanitised (traversal
+segments and leading dots dropped; legitimate names unchanged); chunks
+beyond the declared file size are dropped (honest senders never exceed
+it). No commits, no pushes, no remotes touched, no emulator started.
+
+### Fixes applied (transfer.js unless named)
+
+- **H1 — An inbound peer could silently become a trusted contact.**
+  The connection-open handler and `onHello` both called
+  `upsertContact(c.peer, …)` for *any* connected peer, and `onFileMeta`
+  auto-accepts files from contacts. Pre-fix vm probe (facts, Auto-accept
+  checkbox off): inbound hello → contact exists; same peer's first
+  file-meta → `accepted: true` (auto-download on completion); its
+  clipboard push → OS clipboard overwritten. So anyone who ever learned
+  the code gained permanent auto-accept trust by merely connecting —
+  including a peer the user had explicitly Removed (reconnect re-added
+  them). Fix: `attachConn(c, outbound)` marks user-started connections
+  (`connectTo` passes `true`; a user-initiated duplicate upgrades an
+  inbound-kept connection); open/hello now upsert only when
+  `isEstablishedPeer(c)` (outbound-started or existing contact),
+  otherwise they just log. Tapping **Accept** on that peer's first file
+  calls `upsertContact` — the explicit tap is the trust decision.
+  Received clipboard text auto-copies to the OS clipboard only from an
+  established peer; from a new device it stays in the box/history.
+  Outbound flow unchanged (probe: outbound open still adds the contact).
+- **H2 — Sender-controlled paths reached ZIP entries and download names
+  verbatim.** Probe with the bundled JSZip in Node: entry names
+  `../../evil.txt`, `/abs.txt`, `Photos/../../evil2.txt` were preserved
+  exactly in the generated archive. (This machine's `unzip` strips `../`
+  with warnings — observed — but the archive handed to the user carried
+  the payload for whatever extractor they use.) New pure helpers
+  `safeEntryPath()` (drop empty/`.`/`..`/drive segments, `\` → `/`) and
+  `safeDownloadName()` (single basename, control chars replaced, leading
+  dots and trailing dots/spaces stripped) are now applied at all five
+  sinks: ZIP entry creation, folder ZIP download name, received-file
+  auto-download, received "Save again", and history "Save again".
+  Displayed names/paths are unchanged.
+- **H3 — Receiver stored chunks beyond the declared file size.**
+  Pre-fix probe: declared size 100, two 150-byte chunks → `received`
+  300, all buffered toward the blob and IndexedDB partial. `onChunk`
+  now caps stored bytes at the offered size (and drops chunks entirely
+  when the offered size is not a finite non-negative number). Honest
+  pumps slice exactly the file (resume capped since F12), so no
+  legitimate transfer changes.
+- **H4 — README/UI accuracy (docs + one hint string).** (a) "There is
+  no Chrome/Chromium on this VM" was stale: Chrome 158 is present,
+  headless `--dump-dom` on `transfer.html` rendered this pass, while
+  `--load-extension` still leaves no LeoShare entry in a fresh profile
+  (consistent with passes 1–2). Section rewritten accordingly.
+  (b) Test count 45 → 54 with description of the new pins; element-id
+  claim now covers `popup.html` too. (c) v1.3 contacts sentence and a
+  new Privacy bullet state the H1 pairing model (code = pairing secret;
+  new-device files prompt until Accept/Add). (d) TURN staticauth
+  credential wording said "computed fresh on every connect" in README
+  and the Relay card hint; they are computed in `buildIceServers()` once
+  per tab load — both reworded to "tab load".
+
+### Found, not fixed (mechanism stated)
+
+- **The device code is still the only credential.** 31^6 ≈ 8.9×10^8
+  possibilities (~29.7 bits), codes are random (F9), not human-chosen.
+  Anyone holding the code can still connect inbound and offer files,
+  chat, and clipboard-to-box text — H1 removes the silent trust gain
+  (no auto-contact, no auto-accept, no clipboard overwrite), but there
+  is no per-connection confirmation prompt and PeerJS cloud signalling
+  is unauthenticated by design; adding either is a redesign/new
+  feature, out of scope. Code squatting on the public registry can
+  force a victim tab to rotate codes (the `unavailable-id` path,
+  F12, handles it). Lengthening codes would break stored contacts/QRs.
+- **`file-accept`/`file-decline`/`file-cancel` dispatch is not bound to
+  the sending connection's peer** (`onData` ignores `c` for these;
+  `onFileEnd` likewise does not check `rec.fromPeer`). A third-party
+  peer would need the transfer id — timestamp plus 6 base-36 chars,
+  sent only to the intended recipient — so spraying guesses over a
+  data channel is not practical; the intended recipient spoofing its
+  own accept only harms itself (the sender keeps its original file).
+  Defence-in-depth only; left alone.
+- **H3 bounds overrun against the declared size only.** The declared
+  size is itself sender-chosen, so a peer offering a huge file and
+  actually streaming that much is still memory/IDB-bound by the
+  whole-file design (pass 2 note stands). Streaming hashes/storage
+  would be a redesign.
+- **Staticauth credentials live for the tab's lifetime.** A tab left
+  open past 24 h keeps an expired staticauth username until reload
+  (custom TURN and freeturn unaffected; nothing rebuilds the Peer).
+  Reloading the tab is the existing remedy (footer already says so).
+- **`background.js` `chrome.runtime.onMessage` does not check the
+  sender.** Unreachable by outsiders: the manifest has no
+  `externally_connectable`, so only this extension's own pages can
+  message it (see Checked). Left as defence-in-depth only.
+- **Pass 1–2 found-not-fixed items stand unchanged** (chunk framing
+  assumes one stream per peer — H3 caps bytes per record but does not
+  add file ids; global `connectionOpenedAt`; primary-only Disconnect;
+  auto-download multiple-download prompts; dead `action.onClicked`;
+  demo-relay limits; narrowed `getMyId()` race; double right-click
+  pending-send race). Not redone here.
+
+### Checked, not defects (this pass)
+
+- **Clean checkout:** fresh copy → `node tests/run-tests.js` green
+  before and after fixes; `node --check` OK for `background.js`,
+  `popup.js`, `transfer.js`, `tests/run-tests.js` and all four libs
+  (8 files); `manifest.json` parses (MV3, v1.6.0; keys: action,
+  background, description, icons, manifest_version, name,
+  permissions, version); a reference script confirmed every manifest-,
+  HTML- and `getURL()`-referenced file exists and no app JS contains
+  absolute home/`file://` paths; `.gitignore` excludes only packaged
+  outputs and secret files; no `.pem`/`.key`/keystore/`.env` files and
+  no private-key strings in the tree (only Metered's published shared
+  secret and `free`/`free`, both documented); icons are PNGs at
+  16/48/128. No build step exists (unpacked extension) — nothing was
+  built or faked.
+- **Exported components (MV3 equivalent):** manifest declares no
+  `externally_connectable`, `web_accessible_resources`,
+  `content_scripts`, `host_permissions`, `sandbox`, or CSP override —
+  pages are not web-accessible, nothing is injected into web pages,
+  and the MV3 default CSP applies. Pinned by a new test. Permissions
+  (`storage`, `notifications`, `tabs`, `contextMenus`) are each used;
+  `tabs` is exercised only for the extension's own tab and the
+  explicit "Send current tab URL" click.
+- **Sinks re-audited:** every `innerHTML` interpolation of remote data
+  is escaped (F3 allowlist + pass-2 SVG rejection stand); remaining
+  interpolations are browser enums (ICE state) or locally generated
+  `blob:`/QR-image URLs. No `eval`/`Function`/`document.write`/
+  `insertAdjacentHTML` in app code (grep). Clipboard "Open link" is
+  gated to `https?://` (unchanged). Chat renders via `textContent`.
+- **README/TURN_SETUP claims verified:** 16 KB chunks (`CHUNK`),
+  history 200 / clipboard 20 caps, ~1,500-char previews, QR payload
+  format and scan regex, 20 s wait-for-open, freeturn/staticauth
+  server URLs and credentials in code, `0.peerjs.com` signalling host
+  inside the lib, in-file lib versions PeerJS `1.5.4` (string in lib),
+  JSZip v3.10.1 and qrcode-generator 1.4.4 (headers). Both Metered
+  URLs in `TURN_SETUP.md` returned HTTP 200 today. Route C's coturn
+  user service is `active` + `enabled` on this box (`systemctl --user`;
+  its config/password were not read). `lib/jsqr.js` carries no version
+  string, so the README's "jsQR 1.4.0" claim could not be verified
+  from the file; left unchanged.
+
+### Tests (exact results)
+
+Extended `tests/run-tests.js` (harness gained an async checker and a
+second, rich-stub loader whose elements/handlers/clipboard writes are
+observable): 9 new checks — `safeEntryPath` and `safeDownloadName`
+behaviour, manifest-no-exposure pin, sanitised-sinks source pin, and 5
+behavioural pins (inbound hello creates no contact; first inbound file
+prompts and its Accept tap accepts + adds the contact; outbound connect
+still adds the contact; clipboard auto-copy gated both ways; chunk cap
+at declared size). Pre-fix evidence probes live outside the tree
+(`/tmp/leoshare_probe.js`, `/tmp/leoshare_zipprobe.js`); the same
+scenarios are now committed checks.
+
+- Baseline (pass-2 tree, fresh copy): **45 passed, 0 failed**.
+- After this pass: `node tests/run-tests.js` → **54 passed, 0 failed**
+  (exit 0, ~0.2 s), in the tree and in a fresh copy.
+- `node --check` → OK (8 files, above). Reference-existence script →
+  all referenced files exist. Headless Chrome 158 `--dump-dom` on
+  `transfer.html` via `file://` rendered the page (masked TURN field
+  present); `--load-extension` into a throwaway profile left no
+  LeoShare entry in its Preferences.
+
+## Unverified (third pass, plainly)
+
+- **Extension flows in a real browser remain unverified**, including
+  H1 end-to-end (the `_lsOutbound` expando on a real PeerJS
+  DataConnection, the simultaneous inbound+outbound upgrade path, and
+  Accept-to-add in live Chrome) — pins here are vm-behavioural for the
+  trust/chunk logic and source-level for the sinks. Pass 1–2 items
+  (live transfer/resume/multi-send/QR camera/right-click/TURN
+  allocates, G1/G5/G14 races) likewise remain untested end-to-end.
+- No build step exists for this repo; nothing was built or faked. No git
+  commands were run against remotes; nothing was committed.

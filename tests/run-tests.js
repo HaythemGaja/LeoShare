@@ -17,6 +17,10 @@ function check(name, fn) {
   try { fn(); passed++; console.log('ok - ' + name); }
   catch (e) { failures.push(name + ': ' + e.message); console.log('FAIL - ' + name + ': ' + e.message); }
 }
+async function checkAsync(name, fn) {
+  try { await fn(); passed++; console.log('ok - ' + name); }
+  catch (e) { failures.push(name + ': ' + e.message); console.log('FAIL - ' + name + ': ' + e.message); }
+}
 
 function elStub() {
   return {
@@ -55,7 +59,7 @@ function loadApp(file, exportCode) {
   vm.runInContext(src + '\n;' + exportCode, sandbox, { filename: file });
   return sandbox.__api;
 }
-const t = loadApp('transfer.js', 'globalThis.__api = { normaliseCode, fmtBytes, fmtSpeed, escapeHtml, makeId, previewHtml };');
+const t = loadApp('transfer.js', 'globalThis.__api = { normaliseCode, fmtBytes, fmtSpeed, escapeHtml, makeId, previewHtml, safeEntryPath, safeDownloadName };');
 const p = loadApp('popup.js', 'globalThis.__api = { makeId };');
 
 // ---------- normaliseCode ----------
@@ -115,6 +119,28 @@ check('previewHtml: text preview is escaped', () => {
 check('previewHtml: missing preview renders nothing', () => assert.strictEqual(t.previewHtml(null), ''));
 check('previewHtml: svg data URL renders nothing (scriptable image)', () => {
   assert.strictEqual(t.previewHtml({ kind: 'image', data: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' }), '');
+});
+
+// ---------- path sanitisation (sender-controlled names) ----------
+check('safeEntryPath: traversal and absolute segments stripped, legit paths kept', () => {
+  assert.strictEqual(t.safeEntryPath('../../evil.txt'), 'evil.txt');
+  assert.strictEqual(t.safeEntryPath('/abs.txt'), 'abs.txt');
+  assert.strictEqual(t.safeEntryPath('Photos/../../evil2.txt'), 'Photos/evil2.txt');
+  assert.strictEqual(t.safeEntryPath('Photos/IMG_01.jpg'), 'Photos/IMG_01.jpg');
+  assert.strictEqual(t.safeEntryPath('C:\\evil.txt'), 'evil.txt');
+  assert.strictEqual(t.safeEntryPath('a\\b\\c.txt'), 'a/b/c.txt');
+  assert.strictEqual(t.safeEntryPath(''), 'file');
+  assert.strictEqual(t.safeEntryPath('..'), 'file');
+  assert.strictEqual(t.safeEntryPath(null), 'file');
+});
+check('safeDownloadName: basename only, no leading dots, legit names kept', () => {
+  assert.strictEqual(t.safeDownloadName('../../evil.exe'), 'evil.exe');
+  assert.strictEqual(t.safeDownloadName('a/b\\c.txt'), 'c.txt');
+  assert.strictEqual(t.safeDownloadName('normal file.pdf'), 'normal file.pdf');
+  assert.strictEqual(t.safeDownloadName('.env'), 'env');
+  assert.strictEqual(t.safeDownloadName('..'), 'download');
+  assert.strictEqual(t.safeDownloadName(''), 'download');
+  assert.strictEqual(t.safeDownloadName(null), 'download');
 });
 
 // ---------- makeId (format + uniqueness over many samples) ----------
@@ -227,6 +253,17 @@ check('source: password input shares the dark input styling', () => {
   assert.ok(/input\[type=text\], input\[type=password\]/.test(htmlSrc), 'password input not covered by input CSS');
 });
 
+// ---------- third-pass pins ----------
+check('source: manifest exposes nothing to web pages or other extensions', () => {
+  for (const k of ['externally_connectable', 'web_accessible_resources', 'content_scripts', 'host_permissions']) {
+    assert.strictEqual(manifest[k], undefined, k + ' present in manifest');
+  }
+});
+check('source: ZIP entries and download names are sanitised at the sinks', () => {
+  assert.ok(transferSrc.includes('zip.file(safeEntryPath('), 'ZIP entry not sanitised');
+  assert.ok(transferSrc.includes('a.download = safeDownloadName(rec.meta.name)'), 'receive download not sanitised');
+  assert.ok(transferSrc.includes("a.download = safeDownloadName(folder) + '.zip'"), 'ZIP download name not sanitised');
+});
 check('source: element ids in JS all exist in transfer.html', () => {
   const used = new Set([...transferSrc.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]));
   const present = new Set([...htmlSrc.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
@@ -234,6 +271,113 @@ check('source: element ids in JS all exist in transfer.html', () => {
   assert.deepStrictEqual(missing, []);
 });
 
-console.log('---');
-console.log(passed + ' passed, ' + failures.length + ' failed');
-if (failures.length) { console.log(failures.join('\n')); process.exit(1); }
+// ---------- third-pass behavioural pins (rich DOM stubs) ----------
+// A second transfer.js instance whose elements persist per id/selector and
+// whose events/timers/clipboard writes are observable, so the inbound-trust
+// and chunk-cap fixes run for real instead of by source grep.
+function richEl() {
+  const el = {
+    style: {}, dataset: {}, _handlers: {}, _qs: {},
+    textContent: '', innerHTML: '', value: '', checked: false, disabled: false, className: '',
+    classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); } },
+    addEventListener(ev, fn) { this._handlers[ev] = fn; },
+    querySelector(sel) { if (!this._qs[sel]) this._qs[sel] = richEl(); return this._qs[sel]; },
+    querySelectorAll() { return []; },
+    appendChild() {}, prepend() {}, remove() {}, click() {}, focus() {}, scrollIntoView() {},
+    setAttribute() {}, getAttribute() { return null; }
+  };
+  return el;
+}
+function loadAppRich() {
+  const byId = {}, store = {}, clipWrites = [], timers = [];
+  const sandbox = {
+    console, crypto, URL, Uint8Array, Set, Map, Promise, Date, Math, JSON, String, Number, Array, Object, RegExp, ArrayBuffer,
+    document: {
+      getElementById(id) { if (!byId[id]) byId[id] = richEl(); return byId[id]; },
+      createElement() { return richEl(); },
+      querySelectorAll() { return []; },
+      body: richEl(),
+      addEventListener() {}
+    },
+    chrome: {
+      storage: {
+        local: {
+          async get(k) { if (Array.isArray(k)) { const o = {}; for (const x of k) if (x in store) o[x] = store[x]; return o; } return k in store ? { [k]: store[k] } : {}; },
+          async set(o) { Object.assign(store, o); }, async remove(k) { delete store[k]; }
+        },
+        onChanged: { addListener() {} }
+      },
+      runtime: { getURL: (p) => 'chrome-extension://testext/' + p, id: 'testextid' },
+      notifications: { create() {} }
+    },
+    navigator: { clipboard: { writeText: async (t) => { clipWrites.push(t); }, readText: async () => '' } },
+    location: { reload() {} },
+    setTimeout(fn, ms, ...a) { const t = setTimeout(fn, ms, ...a); timers.push(t); return t; },
+    clearTimeout, setInterval, clearInterval
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  const src = fs.readFileSync(path.join(root, 'transfer.js'), 'utf8');
+  vm.runInContext(src + '\n;globalThis.__api = { onHello, onFileMeta, onChunk, onClipboard, getContact, connectTo, incoming, _setPeer: (p) => { peer = p; }, _setMyId: (v) => { myId = v; } };', sandbox, { filename: 'transfer.js' });
+  return { api: sandbox.__api, clipWrites, clearTimers() { for (const t of timers) clearTimeout(t); } };
+}
+function fakeConn(peer) {
+  return { peer, open: true, handlers: {}, sent: [],
+    on(ev, fn) { this.handlers[ev] = fn; }, send(m) { this.sent.push(m); }, close() {} };
+}
+async function richChecks() {
+  const rich = loadAppRich();
+  const R = rich.api;
+  R._setMyId('leo-me0001');
+  try {
+    const atk = fakeConn('leo-atk001');
+    await checkAsync('pass3 behaviour: inbound hello does not create a contact', async () => {
+      await R.onHello({ type: 'hello', from: 'leo-atk001', displayName: 'Stranger' }, atk);
+      assert.ok(!R.getContact('leo-atk001'), 'inbound peer became a contact on hello');
+    });
+    await checkAsync('pass3 behaviour: first file from inbound peer prompts; Accept tap accepts and adds the contact', async () => {
+      R.onFileMeta({ id: 'f-atk1', name: 'evil.exe', size: 100, mime: 'application/octet-stream', path: 'evil.exe', folder: '' }, atk);
+      const rec = R.incoming.get('f-atk1');
+      assert.strictEqual(rec.accepted, false, 'first inbound file auto-accepted');
+      const click = rec.el._qs['.accept']._handlers.click;
+      assert.strictEqual(typeof click, 'function');
+      click();
+      assert.strictEqual(rec.accepted, true, 'Accept tap did not accept');
+      await new Promise((r) => setTimeout(r, 0));
+      await new Promise((r) => setTimeout(r, 0));
+      assert.ok(R.getContact('leo-atk001'), 'Accept tap did not add the contact');
+    });
+    await checkAsync('pass3 behaviour: outbound connect still adds the contact on open', async () => {
+      const peerObj = { disconnected: false, last: null, connect(code) { this.last = fakeConn(code); return this.last; } };
+      R._setPeer(peerObj);
+      R.connectTo('leo-out001');
+      await peerObj.last.handlers.open();
+      assert.ok(R.getContact('leo-out001'), 'outbound peer not added as contact');
+    });
+    await checkAsync('pass3 behaviour: clipboard from a non-contact does not overwrite the OS clipboard; from a contact does', async () => {
+      await R.onClipboard({ text: 'stranger-text', from: 'leo-clip001', displayName: 'S' }, fakeConn('leo-clip001'));
+      assert.ok(!rich.clipWrites.includes('stranger-text'), 'non-contact clipboard overwrote local clipboard');
+      await R.onClipboard({ text: 'friend-text', from: 'leo-out001', displayName: 'F' }, fakeConn('leo-out001'));
+      assert.ok(rich.clipWrites.includes('friend-text'), 'contact clipboard was not copied');
+    });
+    await checkAsync('pass3 behaviour: chunks are capped at the declared size', async () => {
+      const rec = { meta: { id: 'f-cap1', size: 100, name: 'x.bin' }, chunks: [], received: 0, accepted: true, done: false, fromPeer: 'leo-cap001', bar: { style: {} }, pctEl: { textContent: '' }, lastSaved: 0 };
+      R.incoming.set('f-cap1', rec);
+      const c = fakeConn('leo-cap001');
+      R.onChunk(new Uint8Array(150), c);
+      assert.strictEqual(rec.received, 100);
+      R.onChunk(new Uint8Array(150), c);
+      assert.strictEqual(rec.received, 100);
+      assert.strictEqual(rec.chunks.length, 1);
+      assert.strictEqual(rec.chunks[0].byteLength, 100);
+    });
+  } finally {
+    rich.clearTimers();
+  }
+}
+
+richChecks().then(() => {
+  console.log('---');
+  console.log(passed + ' passed, ' + failures.length + ' failed');
+  if (failures.length) { console.log(failures.join('\n')); process.exit(1); }
+});

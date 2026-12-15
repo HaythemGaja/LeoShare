@@ -135,6 +135,19 @@ function setStatus(text, on) {
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
+// Sender-controlled file/folder names must never become filesystem paths
+// verbatim on this side: strip `..` / absolute / drive segments from ZIP
+// entry paths, and reduce download names to a single safe filename.
+function safeEntryPath(p) {
+  const parts = String(p || '').replace(/\\/g, '/').split('/')
+    .filter((s) => s && s !== '.' && s !== '..' && !/^[a-z]:$/i.test(s));
+  return parts.join('/') || 'file';
+}
+function safeDownloadName(name) {
+  const base = String(name || '').split(/[\\/]/).filter(Boolean).pop() || 'download';
+  const clean = base.replace(/[\u0000-\u001f\u007f]/g, '_').replace(/^\.+/, '').replace(/[. ]+$/, '');
+  return clean || 'download';
+}
 function clearEmpty(list) { const e = list.querySelector('.empty'); if (e) e.remove(); }
 function notify(title, message) {
   try {
@@ -161,6 +174,12 @@ function sendTo(code, msg) {
   if (c && c.open) { c.send(msg); return true; }
   return false;
 }
+// Pairing trust: a connection the user started from here (they typed or
+// selected the code) or an existing contact is established. A brand-new
+// inbound peer is not — merely connecting must not silently make them a
+// contact (whose files would then auto-accept) or let them overwrite the
+// local clipboard. Tapping Accept on their first file establishes them.
+function isEstablishedPeer(c) { return !!(c && (c._lsOutbound || getContact(c.peer))); }
 async function sha256Hex(blob) {
   try {
     const buf = await blob.arrayBuffer();
@@ -467,7 +486,7 @@ function renderHistory() {
       b.className = 'small ghost'; b.textContent = 'Save again';
       b.addEventListener('click', () => {
         const r = receivedBlobs.get(h.fileId);
-        const a = document.createElement('a'); a.href = r.url; a.download = r.name; a.click();
+        const a = document.createElement('a'); a.href = r.url; a.download = safeDownloadName(r.name); a.click();
       });
       actions.appendChild(b);
     }
@@ -862,17 +881,21 @@ async function initPeer() {
   await consumePendingSend();
 }
 
-function attachConn(c) {
+function attachConn(c, outbound) {
   // v1.2.1: ONE connection per peer, kept from the first attempt — even
   // while it is still connecting. v1.2 only rejected a duplicate when the
   // existing conn was already .open, so a second connect (or an incoming
   // conn while our outgoing one was still opening) overwrote the map and
   // orphaned the first conn. Its close handler then deleted the live one.
   if (conns.has(c.peer)) {
+    // A user-initiated attempt upgrades an inbound-kept connection to
+    // established (the user just named this code themselves).
+    if (outbound && !conns.get(c.peer)._lsOutbound) conns.get(c.peer)._lsOutbound = true;
     log('Already have a connection to ' + c.peer + ' — ignoring this duplicate.');
     try { c.close(); } catch (e) {}
     return;
   }
+  c._lsOutbound = !!outbound;
   conns.set(c.peer, c);
   connectingPeers.add(c.peer);
   conn = c; // primary = most recent, for the Disconnect button / messages
@@ -960,7 +983,8 @@ function attachConn(c) {
     const counts = iceCandidatesByPeer[c.peer] || { host: 0, srflx: 0, relay: 0 };
     setStatus('Connected to ' + contactName(c.peer) + ' ✓ — data channel open, you can send files now.', true);
     log('Data channel open to ' + c.peer + ' — ready to send. ICE: ' + (iceStateByPeer[c.peer] || 'connected') + ', relay candidates: ' + counts.relay + (counts.relay ? ' (via TURN relay)' : ' (direct)'), 'ok');
-    await upsertContact(c.peer, { lastSeen: Date.now() });
+    if (isEstablishedPeer(c)) await upsertContact(c.peer, { lastSeen: Date.now() });
+    else log('New device connected: ' + c.peer + ' — not added as a contact yet. Tap Accept on a file from them, or Add contact, to trust them.');
     try { c.send({ type: 'hello', from: myId, displayName: myDisplayName }); } catch (e) {}
     if (pendingClipboard && (pendingClipboard.target === 'connected' || pendingClipboard.target === c.peer)) {
       const text = pendingClipboard.text;
@@ -996,7 +1020,7 @@ function connectTo(code) {
   log('Connecting to ' + code + '…');
   setStatus('Connecting to ' + code + '…');
   const c = peer.connect(code, { reliable: true });
-  attachConn(c);
+  attachConn(c, true);
 }
 
 // Multi-send (feature 3): send to several contacts in turn.
@@ -1068,7 +1092,7 @@ async function onHello(msg, c) {
   // a connected peer must not be able to plant arbitrary contacts.
   const from = c ? c.peer : msg.from;
   if (!from) return;
-  await upsertContact(from, { lastSeen: Date.now() });
+  if (isEstablishedPeer(c)) await upsertContact(from, { lastSeen: Date.now() });
   log('Hello from ' + (msg.displayName || from));
 }
 
@@ -1115,10 +1139,10 @@ function renderFolderGroup(folder) {
     zipBtn.addEventListener('click', async () => {
       try {
         const zip = new JSZip();
-        for (const f of g.files.values()) if (f.blob) zip.file(f.path || f.name, f.blob);
+        for (const f of g.files.values()) if (f.blob) zip.file(safeEntryPath(f.path || f.name), f.blob);
         const blob = await zip.generateAsync({ type: 'blob' });
         const a = document.createElement('a');
-        a.href = URL.createObjectURL(blob); a.download = folder + '.zip'; a.click();
+        a.href = URL.createObjectURL(blob); a.download = safeDownloadName(folder) + '.zip'; a.click();
         log('Downloaded folder ' + folder + ' as ZIP', 'ok');
       } catch (e) { alert('Could not make the ZIP: ' + e.message); }
     });
@@ -1159,7 +1183,13 @@ function onFileMeta(meta, c) {
     renderFolderGroup(meta.folder);
   }
   log(`Incoming file: ${meta.name} (${fmtBytes(meta.size)})${partial ? ' — resumable from ' + fmtBytes(partial.received) : ''}`);
-  el.querySelector('.accept').addEventListener('click', () => acceptFile(meta.id));
+  el.querySelector('.accept').addEventListener('click', () => {
+    acceptFile(meta.id);
+    // The user's explicit Accept is the trust decision for a new device:
+    // adding them here makes later files from them auto-accept, like any
+    // contact. (Auto-accept paths call acceptFile directly, with no tap.)
+    if (rec.fromPeer) upsertContact(rec.fromPeer, { lastSeen: Date.now() }).catch(() => {});
+  });
   el.querySelector('.decline').addEventListener('click', () => {
     const peerCode = rec.fromPeer;
     if (peerCode) sendTo(peerCode, { type: 'file-decline', id: meta.id });
@@ -1204,7 +1234,16 @@ function onChunk(buf, c) {
   let rec = null;
   for (const r of incoming.values()) { if (r.accepted && !r.done && (!c || r.fromPeer === c.peer)) { rec = r; break; } }
   if (!rec) return;
-  const bytes = buf instanceof ArrayBuffer ? buf : buf.buffer ? buf.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) : buf;
+  let bytes = buf instanceof ArrayBuffer ? buf : buf.buffer ? buf.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) : buf;
+  // Never store more than the offered size: an overrunning sender (buggy
+  // or hostile) must not grow the assembled blob / IDB partial without
+  // bound beyond what was declared. Honest pumps slice exactly the file,
+  // so this never trims a legitimate transfer.
+  const limit = Number(rec.meta ? rec.meta.size : NaN);
+  if (!Number.isFinite(limit) || limit < 0) return;
+  const remaining = limit - rec.received;
+  if (remaining <= 0) return;
+  if (bytes.byteLength > remaining) bytes = bytes.slice(0, remaining);
   rec.chunks.push(bytes);
   rec.received += bytes.byteLength;
   const pct = Math.min(100, (rec.received / rec.meta.size) * 100);
@@ -1234,7 +1273,7 @@ async function onFileEnd(id, c) {
   rec.pctEl.textContent = fmtBytes(rec.meta.size);
   const btn = document.createElement('button');
   btn.className = 'small'; btn.textContent = 'Save again'; btn.style.marginTop = '10px';
-  btn.addEventListener('click', () => { const a = document.createElement('a'); a.href = url; a.download = rec.meta.name; a.click(); });
+  btn.addEventListener('click', () => { const a = document.createElement('a'); a.href = url; a.download = safeDownloadName(rec.meta.name); a.click(); });
   rec.el.appendChild(btn);
   // In-place preview after download (feature 8)
   const prev = document.createElement('div');
@@ -1254,7 +1293,7 @@ async function onFileEnd(id, c) {
     renderFolderGroup(rec.meta.folder);
   }
   const a = document.createElement('a');
-  a.href = url; a.download = rec.meta.name;
+  a.href = url; a.download = safeDownloadName(rec.meta.name);
   document.body.appendChild(a); a.click(); a.remove();
   log(`Received complete: ${rec.meta.name} (${fmtBytes(rec.meta.size)})${verified === true ? ' · checksum verified' : verified === false ? ' · CHECKSUM MISMATCH' : ''}`, verified === false ? 'err' : 'ok');
   const fromName = rec.fromPeer ? contactName(rec.fromPeer) : 'LeoShare';
@@ -1561,7 +1600,14 @@ async function onClipboard(msg, c) {
   $('clipText').value = text;
   log('Clipboard received from ' + fromName + ': ' + text.slice(0, 80), 'ok');
   notify('Clipboard from ' + fromName, text.slice(0, 120));
-  try { await navigator.clipboard.writeText(text); log('Copied received text to this clipboard.'); } catch (e) { /* needs a gesture — the Copy button covers it */ }
+  // Only an established peer (a contact, or a connection the user started)
+  // may overwrite the local clipboard. A new inbound device's text still
+  // lands in the box/history above, ready for its Copy button.
+  if (isEstablishedPeer(c)) {
+    try { await navigator.clipboard.writeText(text); log('Copied received text to this clipboard.'); } catch (e) { /* needs a gesture — the Copy button covers it */ }
+  } else {
+    log('Clipboard text from a device that is not a contact yet — left in the box above; press Copy to copy it.');
+  }
 }
 
 async function consumePendingSend() {
