@@ -57,6 +57,7 @@ async function waitForOpen(code, ms) {
 }
 let multiSendTargets = [];     // codes, in order, for feature 3
 let multiSendTimer = null;
+let multiAdvancing = false;    // reentrancy guard for advanceMultiSend()
 let pendingClipboard = null;   // {text, target} waiting for a connection
 let pendingResendTarget = null;
 let folderGroups = new Map();  // folder name -> {count, files:Map path->rec}
@@ -101,7 +102,7 @@ function makeId() {
   return 'leo-' + s;
 }
 function normaliseCode(raw) {
-  let c = (raw || '').trim().toLowerCase();
+  let c = (typeof raw === 'string' ? raw : '').trim().toLowerCase();
   if (!c) return '';
   // Accept a pasted QR payload (leoshare://leo-xxxxxx), surrounding
   // text, or a code typed without the hyphen (leoabc123). Prefer a
@@ -431,7 +432,7 @@ async function loadHistory() {
 async function addHistory(entry) {
   history.unshift({ id: 'h-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6), at: Date.now(), ...entry });
   history = history.slice(0, 200);
-  await chrome.storage.local.set({ leoShareHistory: history });
+  try { await chrome.storage.local.set({ leoShareHistory: history }); } catch (e) {}
   renderHistory();
 }
 function renderHistory() {
@@ -478,7 +479,9 @@ function renderHistory() {
 async function addClipHistory(item) {
   clipHistory.unshift({ at: Date.now(), ...item });
   clipHistory = clipHistory.slice(0, 20);
-  await chrome.storage.local.set({ leoShareClipboard: clipHistory });
+  // A failed save (quota) must not abort the receive path — the text
+  // still reaches the Clipboard box below.
+  try { await chrome.storage.local.set({ leoShareClipboard: clipHistory }); } catch (e) {}
   renderClipboard();
 }
 function renderClipboard() {
@@ -505,7 +508,7 @@ function renderClipboard() {
     }
     const sendBtn = document.createElement('button');
     sendBtn.className = 'small ghost'; sendBtn.textContent = 'Send again';
-    sendBtn.addEventListener('click', () => { $('clipText').value = item.text; sendClipboardText(item.text); });
+    sendBtn.addEventListener('click', () => { $('clipText').value = item.text; sendClipboardText(item.text, item.peer); });
     actions.appendChild(sendBtn);
     list.appendChild(row);
   }
@@ -556,9 +559,15 @@ async function loadPartials() {
   try {
     const all = await partialGetAll();
     for (const p of all) {
-      if (p.received > 0 && p.received < p.meta.size) {
+      if (p.meta && p.received > 0 && p.received < p.meta.size) {
         partials.set(p.id, { meta: p.meta, chunks: p.chunks || [], received: p.received });
         log(`Resumable partial kept: ${p.meta.name} (${fmtBytes(p.received)} / ${fmtBytes(p.meta.size)})`);
+      } else {
+        // Complete (file-end lost), empty, or corrupt records are not
+        // resumable — delete them instead of leaving a full copy of
+        // the file sitting in IndexedDB forever. A re-offer of that
+        // file simply starts from 0.
+        await partialDelete(p.id).catch(() => {});
       }
     }
   } catch (e) {}
@@ -959,6 +968,7 @@ function attachConn(c) {
       sendClipboardText(text, c.peer);
     }
     flushOutbox(c.peer);
+    pumpSendQueue(); // resume a live item unpaused while offline
     updateActiveBar();
   });
 }
@@ -1001,25 +1011,36 @@ function startMultiSend(targets) {
   advanceMultiSend();
 }
 async function advanceMultiSend() {
-  if (!multiSendTargets.length) return;
-  const next = multiSendTargets[0];
-  const c = getConn(next);
-  if (c && c.open) {
-    // Still sending to this peer? Check its outbox + live queue.
-    const live = sendQueue.some((x) => x.target === next);
-    let queued = 0;
-    try { queued = (await idbGetAll()).filter((r) => r.to === next && (r.status === 'queued' || r.status === 'sending')).length; } catch (e) {}
-    if (live || queued) { flushOutbox(next); return; }
-    // Done with this peer — move on.
-    multiSendTargets.shift();
-    try { c.close(); } catch (e) {}
-    log('Multi-send: finished ' + contactName(next) + ', moving to next…');
-  }
-  if (!multiSendTargets.length) return;
-  const target = multiSendTargets[0];
-  if (!getConn(target) || !getConn(target).open) {
-    log('Multi-send: connecting to ' + contactName(target) + '…');
-    connectTo(target);
+  // The 3 s timer, connection close/open handlers and the pump's
+  // finally block can all call this at once; overlapping calls could
+  // both pass the "done" check across the await below and shift()
+  // twice, silently skipping a target. One advance at a time — the
+  // timer re-triggers within 3 s.
+  if (multiAdvancing) return;
+  multiAdvancing = true;
+  try {
+    if (!multiSendTargets.length) return;
+    const next = multiSendTargets[0];
+    const c = getConn(next);
+    if (c && c.open) {
+      // Still sending to this peer? Check its outbox + live queue.
+      const live = sendQueue.some((x) => x.target === next);
+      let queued = 0;
+      try { queued = (await idbGetAll()).filter((r) => r.to === next && (r.status === 'queued' || r.status === 'sending')).length; } catch (e) {}
+      if (live || queued) { flushOutbox(next); return; }
+      // Done with this peer — move on.
+      multiSendTargets.shift();
+      try { c.close(); } catch (e) {}
+      log('Multi-send: finished ' + contactName(next) + ', moving to next…');
+    }
+    if (!multiSendTargets.length) return;
+    const target = multiSendTargets[0];
+    if (!getConn(target) || !getConn(target).open) {
+      log('Multi-send: connecting to ' + contactName(target) + '…');
+      connectTo(target);
+    }
+  } finally {
+    multiAdvancing = false;
   }
 }
 
@@ -1038,20 +1059,24 @@ function onData(data, c) {
   else if (msg.type === 'file-end') onFileEnd(msg.id, c);
   else if (msg.type === 'text') addMessage(msg.text, 'them');
   else if (msg.type === 'clipboard') onClipboard(msg, c);
-  else if (msg.type === 'hello') onHello(msg);
-  else if (msg.type === 'missed-notice') onMissedNotice(msg);
+  else if (msg.type === 'hello') onHello(msg, c);
+  else if (msg.type === 'missed-notice') onMissedNotice(msg, c);
 }
 
-async function onHello(msg) {
-  if (!msg.from) return;
-  await upsertContact(msg.from, { lastSeen: Date.now() });
-  log('Hello from ' + (msg.displayName || msg.from));
+async function onHello(msg, c) {
+  // Prefer the authenticated connection peer over the claimed `from` —
+  // a connected peer must not be able to plant arbitrary contacts.
+  const from = c ? c.peer : msg.from;
+  if (!from) return;
+  await upsertContact(from, { lastSeen: Date.now() });
+  log('Hello from ' + (msg.displayName || from));
 }
 
-async function onMissedNotice(msg) {
+async function onMissedNotice(msg, c) {
   if (!msg.items || !msg.items.length) return;
-  const fromName = msg.displayName || contactName(msg.from) || msg.from;
-  for (const it of msg.items) missed.push({ from: msg.from, fromName, name: it.name, size: it.size, at: it.queuedAt || Date.now() });
+  const fromCode = c ? c.peer : (msg.from || '');
+  const fromName = msg.displayName || contactName(fromCode) || fromCode;
+  for (const it of msg.items) missed.push({ from: fromCode, fromName, name: it.name, size: it.size, at: it.queuedAt || Date.now() });
   await saveMissed();
   const names = msg.items.map((i) => i.name).join(', ');
   log(`Missed while you were offline: ${fromName} tried to send ${names}`, 'err');
@@ -1214,10 +1239,11 @@ async function onFileEnd(id, c) {
   // In-place preview after download (feature 8)
   const prev = document.createElement('div');
   prev.className = 'preview';
-  if (rec.meta.mime && rec.meta.mime.startsWith('image/')) prev.innerHTML = `<img src="${url}" alt="received image">`;
-  else if (rec.meta.mime && rec.meta.mime.startsWith('video/')) prev.innerHTML = `<video controls src="${url}"></video>`;
-  else if (rec.meta.mime && rec.meta.mime.startsWith('audio/')) prev.innerHTML = `<audio controls src="${url}"></audio>`;
-  else if (rec.meta.mime && rec.meta.mime.startsWith('text/')) {
+  const mMime = typeof rec.meta.mime === 'string' ? rec.meta.mime : '';
+  if (mMime.startsWith('image/')) prev.innerHTML = `<img src="${url}" alt="received image">`;
+  else if (mMime.startsWith('video/')) prev.innerHTML = `<video controls src="${url}"></video>`;
+  else if (mMime.startsWith('audio/')) prev.innerHTML = `<audio controls src="${url}"></audio>`;
+  else if (mMime.startsWith('text/')) {
     try { const t = await blob.slice(0, 2000).text(); prev.innerHTML = `<pre>${escapeHtml(t)}</pre>`; } catch (e) {}
   }
   if (prev.innerHTML) rec.el.appendChild(prev);
@@ -1275,11 +1301,17 @@ async function cancelSend(itemId, byUser) {
 function onFileCancelled(id) {
   const item = sendQueue.find((x) => x.id === id);
   if (!item) return;
+  // Stop the pump loop for this item — it checks `cancelled` every
+  // chunk. Without this it kept sending the cancelled file's bytes
+  // into the receiver's next open download slot.
+  item.cancelled = true;
   item.statusEl.textContent = 'Cancelled by the other device.';
   log('Other side cancelled ' + (item.fileName || item.file.name), 'err');
   if (item.outboxId) { idbDelete(item.outboxId).then(() => renderOutbox()).catch(() => {}); }
   sendQueue = sendQueue.filter((x) => x.id !== id);
-  sending = false;
+  // Do not reset `sending` here — if the pump is mid-file on another
+  // item, resetting it would start a second concurrent pump loop.
+  // The running loop's finally block owns the flag and advances.
   pumpSendQueue();
 }
 
@@ -1337,7 +1369,10 @@ async function queueFiles(entries) {
       await queueOffline(entries, target);
     }
   }
-  if (multi.length > 1) startMultiSend(multi);
+  // Only start the multi-send march when multi was the chosen route —
+  // a history "Send again…" pick must not also set off connections to
+  // every ticked contact.
+  if (multi.length > 1 && !resendTarget) startMultiSend(multi);
 }
 
 async function sendLive(entries, target) {
@@ -1400,13 +1435,20 @@ async function onFileDeclined(id) {
     renderOutbox();
   }
   sendQueue = sendQueue.filter((x) => x.id !== id);
-  sending = false;
+  // No `sending = false` here either (see onFileCancelled): if another
+  // file is mid-pump, resetting the flag would start a second loop
+  // sending the same item's slices twice.
   pumpSendQueue();
 }
 
 async function pumpSendQueue() {
   if (sending) return;
-  const item = sendQueue.find((x) => x.accepted && !x.paused && !x.cancelled && getConn(x.target) && getConn(x.target).open);
+  // One byte stream per peer at a time: never start another file to a
+  // peer that already has a partly-sent item (e.g. paused mid-file) —
+  // the receiver appends chunks to its first open download for that
+  // peer, so interleaving would corrupt both files.
+  const item = sendQueue.find((x) => x.accepted && !x.paused && !x.cancelled && getConn(x.target) && getConn(x.target).open
+    && !sendQueue.some((y) => y !== x && y.target === x.target && y.sent > 0 && !y.cancelled));
   if (!item) return;
   sending = true;
   const c = getConn(item.target);
@@ -1422,13 +1464,16 @@ async function pumpSendQueue() {
       const slice = f.slice(offset, offset + CHUNK);
       const buf = await slice.arrayBuffer();
       let waited = 0;
-      const dc = getConn(item.target).dataChannel;
+      const dcConn = getConn(item.target);
+      const dc = dcConn && dcConn.dataChannel;
       while (dc && dc.bufferedAmount > 1024 * 1024 && waited < 30000) {
         await new Promise((r) => setTimeout(r, 50));
         waited += 50;
       }
       if (item.paused || item.cancelled) break;
-      getConn(item.target).send(buf);
+      const cur = getConn(item.target);
+      if (!cur || !cur.open) throw new Error('Connection lost');
+      cur.send(buf);
       item.sent += buf.byteLength;
       const pct = (item.sent / f.size) * 100;
       item.bar.style.width = pct.toFixed(1) + '%';
@@ -1440,7 +1485,9 @@ async function pumpSendQueue() {
     if (item.paused) { item.statusEl.textContent = 'Paused — tap Resume to continue'; return; }
     if (item.cancelled) return;
     if (item.sent < f.size) throw new Error('Connection lost');
-    getConn(item.target).send({ type: 'file-end', id: item.id });
+    const endConn = getConn(item.target);
+    if (!endConn || !endConn.open) throw new Error('Connection lost');
+    endConn.send({ type: 'file-end', id: item.id });
     item.bar.style.width = '100%';
     item.barWrap.classList.add('done');
     item.statusEl.textContent = 'Sent ✓';
@@ -1506,10 +1553,11 @@ async function sendClipboardText(text, target) {
 }
 
 async function onClipboard(msg, c) {
-  const text = msg.text || '';
+  const text = typeof msg.text === 'string' ? msg.text : '';
   if (!text) return;
-  const fromName = msg.displayName || contactName(msg.from) || (c ? c.peer : '');
-  await addClipHistory({ direction: 'received', text, peer: msg.from || (c ? c.peer : ''), peerName: fromName });
+  const peerCode = c ? c.peer : (msg.from || '');
+  const fromName = msg.displayName || contactName(peerCode) || peerCode;
+  await addClipHistory({ direction: 'received', text, peer: peerCode, peerName: fromName });
   $('clipText').value = text;
   log('Clipboard received from ' + fromName + ': ' + text.slice(0, 80), 'ok');
   notify('Clipboard from ' + fromName, text.slice(0, 120));
@@ -1601,11 +1649,12 @@ async function startScan() {
         }
       }
     }, 300);
-  } catch (e) { alert('Camera scan needs camera permission — allow it, or type the code instead. (' + e.message + ')'); }
+  } catch (e) { stopScan(); alert('Camera scan needs camera permission — allow it, or type the code instead. (' + e.message + ')'); }
 }
 function stopScan() {
   if (scanTimer) { clearInterval(scanTimer); scanTimer = null; }
   if (scanStream) { scanStream.getTracks().forEach((t) => t.stop()); scanStream = null; }
+  $('scanVideo').srcObject = null;
   $('scanVideo').style.display = 'none';
   $('scanActions').style.display = 'none';
 }
@@ -1622,6 +1671,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
   $('connectBtn').addEventListener('click', () => connectTo($('peerInput').value));
   $('peerInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') connectTo($('peerInput').value); });
+  // Choosing a recipient in "Send to" must stick: without this listener
+  // the next renderContacts() (every hello/connect upsert) reset the
+  // dropdown to selectedContact, silently undoing the user's pick.
+  $('sendToSelect').addEventListener('change', () => {
+    const code = normaliseCode($('sendToSelect').value);
+    selectedContact = code || null;
+    if (code) $('peerInput').value = code;
+    renderContacts();
+  });
   $('disconnectBtn').addEventListener('click', () => {
     if (conn) conn.close();
     // If other peers are still connected, primary switches in the close handler.

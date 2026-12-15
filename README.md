@@ -12,7 +12,8 @@ No email. No Google Drive. Nothing is uploaded to any server.
   DataChannel (DTLS). PeerJS cloud (`0.peerjs.com`) is used only for
   signalling — to introduce the two browsers. It never sees your files.
 - Files are sent in 16 KB pieces with progress, speed, and Accept/Decline
-  on the receiving side. Received files download automatically.
+  on the receiving side. Files from contacts download automatically once
+  accepted; files from other devices download after you tap Accept.
 
 ## What's new in v1.6 (second demo relay — the staticauth relay was dead too)
 
@@ -256,6 +257,9 @@ Queued files wait safely on the sender — closing the tab does not lose them.
   bundled libs). Manifest is v1.6.0. Every element id the code uses was
   verified present in transfer.html. All script sources are local files
   that exist — no remote/CDN scripts.
+- `node tests/run-tests.js` — 45 passed, 0 failed (Node, no dependencies):
+  pure-helper behaviour plus source-level pins for the DOM-wiring fixes.
+  Live two-browser flows remain untested here (below).
 - JSZip and the QR generator were run for real in Node: a ZIP with a
   folder structure was created and re-opened, a QR for
   `leoshare://leo-abc123` was generated, and SHA-256("hello") matched

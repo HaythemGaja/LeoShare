@@ -72,6 +72,16 @@ check('normaliseCode: empty stays empty', () => {
   assert.strictEqual(t.normaliseCode('   '), '');
   assert.strictEqual(t.normaliseCode(null), '');
 });
+check('normaliseCode: non-string inputs become empty (no throw)', () => {
+  assert.strictEqual(t.normaliseCode(undefined), '');
+  assert.strictEqual(t.normaliseCode(123), '');
+  assert.strictEqual(t.normaliseCode({}), '');
+  assert.strictEqual(t.normaliseCode(['leo-abc123']), '');
+});
+check('fmtSpeed formats bytes per second', () => {
+  assert.strictEqual(t.fmtSpeed(0), '0 B/s');
+  assert.strictEqual(t.fmtSpeed(2048), '2.0 KB/s');
+});
 
 // ---------- formatting / escaping ----------
 check('fmtBytes boundaries', () => {
@@ -103,6 +113,9 @@ check('previewHtml: text preview is escaped', () => {
   assert.ok(html.includes('&lt;script&gt;'), html);
 });
 check('previewHtml: missing preview renders nothing', () => assert.strictEqual(t.previewHtml(null), ''));
+check('previewHtml: svg data URL renders nothing (scriptable image)', () => {
+  assert.strictEqual(t.previewHtml({ kind: 'image', data: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=' }), '');
+});
 
 // ---------- makeId (format + uniqueness over many samples) ----------
 const ID_RE = /^leo-[abcdefghjkmnpqrstuvwxyz23456789]{6}$/;
@@ -117,6 +130,7 @@ check('popup makeId: format', () => {
 
 // ---------- source-level pins for DOM-wiring fixes ----------
 const transferSrc = fs.readFileSync(path.join(root, 'transfer.js'), 'utf8');
+const popupSrc = fs.readFileSync(path.join(root, 'popup.js'), 'utf8');
 const htmlSrc = fs.readFileSync(path.join(root, 'transfer.html'), 'utf8');
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
 
@@ -149,6 +163,70 @@ check('source: footer version matches manifest', () => {
 check('source: unused downloads permission removed', () => {
   assert.ok(!manifest.permissions.includes('downloads'), manifest.permissions.join(','));
 });
+// ---------- second-pass pins ----------
+function blockOf(fnSig) {
+  const at = transferSrc.indexOf(fnSig);
+  assert.ok(at >= 0, fnSig + ' not found');
+  const end = transferSrc.indexOf('\n}\n', at);
+  return transferSrc.slice(at, end);
+}
+check('source: remote cancel stops the pump loop; neither handler resets sending', () => {
+  const cancel = blockOf('function onFileCancelled(id) {');
+  assert.ok(cancel.includes('item.cancelled = true;'), 'onFileCancelled does not flag the item cancelled');
+  assert.ok(!cancel.includes('sending = false;'), 'onFileCancelled still resets the pump flag');
+  const decline = blockOf('async function onFileDeclined(id) {');
+  assert.ok(!decline.includes('sending = false;'), 'onFileDeclined still resets the pump flag');
+});
+check('source: pump rechecks the connection before sending a chunk', () => {
+  assert.ok(/cur\.send\(buf\)/.test(transferSrc), 'post-wait conn recheck missing');
+  assert.ok(/endConn\.send\(\{ type: 'file-end'/.test(transferSrc), 'file-end conn recheck missing');
+});
+check('source: pump never interleaves a second file into a partly-sent peer stream', () => {
+  assert.ok(transferSrc.includes('y.sent > 0'), 'per-peer partial-stream guard missing');
+});
+check('source: clipboard Send again targets the original peer', () => {
+  assert.ok(transferSrc.includes('sendClipboardText(item.text, item.peer)'), 'clipboard resend peer missing');
+});
+check('source: Send-to dropdown choice is wired to selectedContact', () => {
+  assert.ok(transferSrc.includes("sendToSelect').addEventListener('change'"), 'sendToSelect change listener missing');
+});
+check('source: multi-send march starts only when multi was the chosen route', () => {
+  assert.ok(transferSrc.includes('multi.length > 1 && !resendTarget'), 'resend exclusivity missing');
+});
+check('source: failed camera start releases the stream', () => {
+  assert.ok(transferSrc.includes('catch (e) { stopScan();'), 'startScan catch cleanup missing');
+  assert.ok(transferSrc.includes("scanVideo').srcObject = null"), 'stopScan does not detach the video source');
+});
+check('source: non-resumable partial records are deleted at load', () => {
+  const load = blockOf('async function loadPartials() {');
+  assert.ok(load.includes('await partialDelete(p.id)'), 'orphan partial cleanup missing');
+  assert.ok(load.includes('p.meta &&'), 'loadPartials does not guard missing meta');
+});
+check('source: history/clipboard storage saves cannot abort a receive', () => {
+  assert.ok(/try \{ await chrome\.storage\.local\.set\(\{ leoShareHistory/.test(transferSrc), 'history save unguarded');
+  assert.ok(/try \{ await chrome\.storage\.local\.set\(\{ leoShareClipboard/.test(transferSrc), 'clipboard save unguarded');
+});
+check('source: peer attribution prefers the authenticated connection peer', () => {
+  assert.ok(transferSrc.includes('const from = c ? c.peer : msg.from;'), 'onHello attribution missing');
+  assert.ok(transferSrc.includes("const peerCode = c ? c.peer : (msg.from || '');"), 'onClipboard attribution missing');
+  assert.ok(transferSrc.includes("const fromCode = c ? c.peer : (msg.from || '');"), 'onMissedNotice attribution missing');
+});
+check('source: received-file preview guards non-string mime', () => {
+  assert.ok(transferSrc.includes("typeof rec.meta.mime === 'string'"), 'mime type guard missing');
+});
+check('source: channel open also pumps live sends resumed while offline', () => {
+  assert.ok(transferSrc.includes('flushOutbox(c.peer);\n    pumpSendQueue();'), 'open-handler pump missing');
+});
+check('source: advanceMultiSend is reentrancy-guarded', () => {
+  assert.ok(transferSrc.includes('if (multiAdvancing) return;'), 'multi-advance guard missing');
+});
+check('source: popup Open focuses the transfer tab window', () => {
+  assert.ok(popupSrc.includes('chrome.windows.update(tabs[0].windowId'), 'popup window focus missing');
+});
+check('source: password input shares the dark input styling', () => {
+  assert.ok(/input\[type=text\], input\[type=password\]/.test(htmlSrc), 'password input not covered by input CSS');
+});
+
 check('source: element ids in JS all exist in transfer.html', () => {
   const used = new Set([...transferSrc.matchAll(/\$\('([^']+)'\)/g)].map((m) => m[1]));
   const present = new Set([...htmlSrc.matchAll(/id="([^"]+)"/g)].map((m) => m[1]));
