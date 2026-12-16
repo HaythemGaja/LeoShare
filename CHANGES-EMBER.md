@@ -563,3 +563,276 @@ scenarios are now committed checks.
   allocates, G1/G5/G14 races) likewise remain untested end-to-end.
 - No build step exists for this repo; nothing was built or faked. No git
   commands were run against remotes; nothing was committed.
+
+---
+
+## Fourth pass — performance & accessibility (appended 2026-12-15)
+
+Scope: **new theme only** — measurable performance waste and unreachable /
+unnamed controls. Passes 1–3 (F1–F14, G1–G16, H1–H4) were read and not
+redone. Every fix below has a pre-fix measurement (temporary probe scripts
+in a workspace scratch folder, removed after use; quoted inline) or an audit
+count. Smallest correct changes; no redesign, no new features, no layout or
+content changes (accessible names use `aria-label`, so nothing visible
+moves). **No removals.** Disclosed behaviour changes: progress bars/text now
+paint at most 5×/s instead of per chunk (final 100% always paints; the bar's
+existing .2 s CSS transition keeps it looking continuous); QR scanning
+decodes at ≤640 px on the long side and pauses while the tab is hidden;
+partial-download saves changed storage format (IndexedDB v3, below) with
+v2 records still loading; the activity log and chat list keep only their
+last 200 entries in the DOM. No commits, no pushes, no remotes touched, no
+emulator started.
+
+### Fixes applied
+
+- **I1 — Progress painted on every 16 KB chunk (sender + receiver).**
+  Probe (Node vm, receiver `onChunk`): a 10 MB file in 16 KB chunks caused
+  **640 bar-width writes + 640 percent-text writes** — each a layout-forcing
+  DOM write, on top of the bar's CSS width transition restarting per chunk.
+  Both `pumpSendQueue()` and `onChunk()` now paint through
+  `paintProgress()`, throttled to 200 ms (the 100% paint always runs).
+  Post-fix pins: ≤2 writes over 640 pump-style calls and ≤2 over 100 real
+  `onChunk` calls. The pump's per-chunk `arrayBuffer()` read and `send()`
+  are unchanged (see Found-not-fixed on chunk size).
+- **I2 — Partial-download saves rewrote the whole file every megabyte.**
+  `savePartial()` put `{chunks: rec.chunks, …}` — the entire accumulated
+  byte array — on every 1 MB, so total bytes written to IndexedDB grow
+  quadratically: **5,050 MB written for a 100 MB download** (125,250 MB for
+  500 MB), each put also structured-cloning the growing array on the main
+  thread (Node proxy: cloning at each save for a 32 MB file moved 528 MB
+  in 579 ms). Bytes now append: DB bumped to v3 with a `partialChunks`
+  store (compound key `[id, seq]`, index `byId`); each save writes one new
+  batch record holding only the not-yet-persisted chunks, and the
+  `partials` meta record carries counts only (`chunksSaved`/
+  `batchesSaved`). `loadPartials()` recomputes `received` from the batches
+  actually present (filtered to `seq < batchesSaved`), so a crash between
+  a batch put and its meta put resumes from bytes on disk, never from a
+  count that overstates them. Legacy v2 records with inline `chunks` still
+  load; their first new save re-persists all chunks as batch 0
+  (`persistedChunks: 0`), so the format switch loses nothing. The save
+  end-index is captured before the `await`, so chunks arriving mid-save
+  are never claimed persisted (they ride the next save; concurrent saves
+  reuse a seq with a superset slice, which overwrites harmlessly).
+  `partialDelete()` now deletes meta + batches (all existing call sites —
+  complete, decline, cancel-download, load cleanup — already treated it
+  best-effort). Post-fix pin over a fake IDB: 3 MB fed → exactly 3 MB
+  persisted across 3 batch records, meta record has no `chunks` field,
+  reload round-trips `received`.
+- **I3 — Activity log and chat list grew without bound.** `log()` appended
+  a div per distinct line and never removed any (probe: 1,000 distinct
+  lines → 1,000 DOM children), and its dedup map kept every distinct
+  message forever; `addMessage()` had the same unbounded append. Both
+  panels now cap at 200 children (oldest removed), and `lastLogAt` entries
+  older than the 10 s dedup window are pruned once the map passes 1,000.
+  Pins: 300 log lines → ≤200 children with the newest present; 250 chat
+  messages → ≤200.
+- **I4 — Three libraries parsed on every tab open, used only on demand.**
+  `transfer.html` eagerly loaded jsQR (256,885 B; Node vm parse+exec
+  median 7.7 ms), JSZip (97,630 B; 1.3 ms) and qrcode-generator (20,730 B;
+  0.1 ms) — 375,245 B combined — although they are referenced only by
+  Scan QR, folder-ZIP download, and Show QR respectively. Those three
+  script tags are gone (PeerJS stays eager); `ensureLib(src)` injects the
+  local script on first use and caches the promise per src. `showQr()`
+  became async (its existing try/catch now also covers load failure),
+  `startScan()` awaits jsQR before touching the camera, and the ZIP
+  handler awaits JSZip inside its existing try. The generated QR `<img>`
+  also gains an alt (`LeoShare QR code for <code>`; the lib emits none
+  when no alt argument is passed, so it is set after insertion). Pin:
+  `ensureLib` injects exactly one script element per src and returns the
+  cached promise.
+- **I5 — QR scan decoded full camera frames, even in a hidden tab.**
+  Each 300 ms tick copied `videoWidth×videoHeight` into a canvas and ran
+  jsQR over all of it (1280×720 = 921,600 px / 3.7 MB per tick; 1920×1080
+  = 2,073,600 px). Frames now scale to ≤640 px on the long side
+  (230,400 px — 4×/9× fewer pixels), the canvas context requests
+  `willReadFrequently` (avoids the GPU-readback stall on `getImageData`),
+  and ticks are skipped while `document.hidden`. Trade-off disclosed in
+  scope: a very small/distant QR may decode less reliably at 640 px; the
+  typed-code path is unchanged.
+- **I6 — Queue render read the whole outbox twice.** `renderOutbox()`
+  fetched all records, then `syncOutboxCount()` fetched them all again
+  just to count queued rows. `syncOutboxCount(preloaded)` now accepts the
+  already-fetched array.
+- **I7 — Twelve visible controls had no accessible name.** Audit of
+  `transfer.html`: `displayName`, `peerInput`, `newContactCode`,
+  `newContactName`, `turnUrl`, `turnUser`, `turnPass`, `clipText`,
+  `historySearch`, `msgInput` were placeholder-only, `sendToSelect` had a
+  `<label>` with no `for`, and `historyFilter` had no label at all. Each
+  now has an `aria-label` drawn from its placeholder/purpose (no visible
+  layout change), and the Send-to label gained `for="sendToSelect"`. The
+  two `display:none` file inputs are exempt — they are not exposed to
+  assistive tech and are operated by labelled buttons. Pin parses both
+  HTML files and requires every visible input/select/textarea to be
+  labelled (aria-label, `label[for]`, or wrapping label — the auto-accept
+  checkbox).
+- **I8 — State changes were silent to screen readers.** Zero `aria-live`
+  regions existed: `setStatus()` connect-state changes, incoming chat
+  (`#messages`), and the popup's "Code copied ✓" feedback were never
+  announced. `statusText` and `#messages` are now `aria-live="polite"`,
+  the popup `#status` likewise, and the purely decorative status dot is
+  `aria-hidden="true"` (its text companion carries the meaning).
+- **I9 — Progress bars were invisible to assistive tech.** The three
+  `.bar` templates (live send, queued send, incoming) are now
+  `role="progressbar"` with min/max/now and a per-file `aria-label`;
+  `paintProgress()` (I1) keeps `aria-valuenow` in step at paint cadence,
+  and both completion paths set it to 100. No live-region spam: values
+  update quietly, the adjacent percent text carries the same numbers.
+- **I10 — Repeated row buttons had identical accessible names.** Every
+  contact row rendered "Chat / Send file / Rename / Remove", every queue
+  row "Send now / Remove", etc. — a screen-reader or voice-control user
+  heard the same word repeatedly with no way to tell which device/file it
+  acted on. All dynamic buttons now set subject-specific `aria-label`s:
+  contact actions (`Chat with <name>`, …), queue Send/Remove (file +
+  recipient), history Send/Save again (file), clipboard Copy/Open/Send
+  again (text/link/target), folder ZIP (folder name), Accept/Decline
+  (file), Cancel download/sending and Pause/Resume (file; Pause's label
+  tracks Resume state), and the received-file Save again. Labels via
+  `setAttribute`, so sender-controlled names cannot break markup. Pin:
+  ≥10 `aria-label` sites plus a behavioural check that rendered Chat
+  buttons are named by contact.
+- **I11 — The drop zone was mouse-only.** `#dropZone` had a click handler
+  and `cursor:pointer` but no tabindex/role/keyboard path. It is now
+  `tabindex="0" role="button"` with an `aria-label`, and Enter/Space
+  activate it like a click (the Choose files/folder buttons already
+  provided an equivalent path; this makes the primary-looking control
+  itself reachable).
+- **I12 — No authored focus indicator or motion preference.** Only text
+  inputs had a `:focus` rule; buttons/select/textarea/drop-zone relied on
+  UA defaults. Added `:focus-visible` outlines (transfer + popup) and a
+  `prefers-reduced-motion: reduce` rule disabling transitions.
+- **I13 — Text colours below WCAG AA contrast.** Measured ratios:
+  `#64748b` on `#0f172a` = **3.75** and on `#1e293b` = **3.07** (footer
+  12 px, `.empty`, the multisend empty note in HTML *and* the JS template,
+  popup `.note` 11 px), and `#94a3b8` on `#334155` = **4.04** (11 px
+  offline badge). The `#64748b` sites now use `#94a3b8` (6.96 on
+  `#0f172a`, 5.71 on `#1e293b` — the palette's existing hint colour) and
+  `.badge.offline` uses `#cbd5e1` (6.97 on `#334155`). No `#64748b`
+  remains in app sources (pinned).
+- **I14 — Landmark and media naming.** The page wrapper is now
+  `<main class="wrap">` (was a plain div; class-based CSS unchanged, so
+  no visual change). `#scanVideo` gained an `aria-label`;
+  `previewHtml()` takes the file name so preview images announce
+  “<name> preview” instead of "preview" (absent name keeps the old alt,
+  which the existing pins cover); received-file images now use the file
+  name as alt instead of "received image", and received video/audio get
+  `aria-label="Received video/audio: <name>"`.
+- **I15 — README test count (docs).** 54 → 75 to match the suite below.
+
+### Found, not fixed (mechanism stated)
+
+- **16 KB chunk size retained.** Per-chunk costs that remain are one
+  `slice().arrayBuffer()` read and one `send()` per chunk (plus three
+  `getConn()` lookups — a regex-normalise + Map get each); the DOM cost,
+  the larger term, is gone (I1). Raising CHUNK would cut message/read
+  counts 4× at 64 KB and both peers already tolerate any chunk size, but
+  it is protocol tuning whose benefit cannot be measured here (no local
+  two-browser WebRTC benchmark; passes 1–3 left live flows unverified)
+  and interacts with old-peer compatibility — not changed on arithmetic
+  alone.
+- **Whole-file SHA-256 still buffers the whole file** (`sha256Hex` via
+  `blob.arrayBuffer()`, run before the offer in `sendLive()`/`queueOffline()`
+  and again on the receiver at `file-end`). This is the pass-2 design
+  note standing: `crypto.subtle.digest` is one-shot with no incremental
+  API, and the hash must travel in `file-meta` before acceptance, so
+  streaming verification means a hand-rolled incremental SHA-256 or a
+  protocol change — a redesign, out of scope.
+- **Session-retained received files.** `receivedBlobs` object URLs are
+  never revoked, `folderGroups` keep blob references for the ZIP button,
+  completed `incoming` records keep their chunk arrays, and `sendList`/
+  `recvList` items accumulate for the tab's lifetime. That retention is
+  what the in-page "Save again" buttons and previews serve; evicting
+  entries risks breaking those mid-session, so the lifetime is left as
+  designed (a tab reload is the reset). Noted, not changed.
+- **Contact-row click is still mouse/touch-only** (`row` click →
+  `selectContact`). No action is unreachable by keyboard: each row's
+  Chat / Send file buttons perform the same selection and are Tab-reachable
+  (now distinctly named, I10). Making rows focusable would add a duplicate
+  tab stop per contact whose only effect the buttons already provide.
+- **Outbox `idbGetAll()` reads remain in flush/advance paths.**
+  `flushOutbox()` and the 3 s `advanceMultiSend()` check still read all
+  queue records, but stored values are Blob *handles* — structured-cloning
+  them copies no file bytes (unlike the ArrayBuffer chunks in I2), and
+  queues are user-scale small. Only the pure-duplicate read (I6) was cut.
+- **Native `alert`/`confirm`/`prompt` dialogs retained** (recipient
+  errors, Rename, New code, Remove). They are keyboard-operable and
+  announced by the browser; replacing them is a UX redesign.
+- **Pass 1–3 found-not-fixed items stand unchanged** (chunk framing
+  assumes one stream per peer, global `connectionOpenedAt`, primary-only
+  Disconnect, demo-relay limits, narrowed `getMyId()` race, double
+  right-click pending-send race, store-name trust model). Not redone here.
+
+### Checked, not defects (this pass)
+
+- **Idle cost:** no always-on polling exists. Timers are: scan interval
+  (now hidden-tab-skipping, I5), multi-send 3 s advance (only during a
+  march), flush retries (5 s, capped ~60 s, only while connecting), and
+  `waitForOpen`'s 150 ms poll (only during a connect attempt, ≤20 s).
+- **Contrast after fixes:** hint/log greys 5.71–6.96, online badge 5.23,
+  queued badge 5.43, offline badge 6.97, log `.err` 6.45 / `.ok` 10.25,
+  popup status 8.33 — all ≥4.5 for their small text (ratios measured in
+  the audit probe). Touch targets: `.small` buttons ≈32 px tall pass
+  WCAG 2.5.8 AA (24 px minimum); enlarging them would change layout.
+- **Controls inventory:** every button in both pages is a native
+  `<button>` with visible text (no icon-only or div buttons besides the
+  drop zone, fixed in I11); `lang="en"`, title, and h1→h2 heading order
+  were already correct. Popup ids used in JS (5) all exist in
+  `popup.html` (grep this pass; transfer ids are pinned in tests).
+- **Referenced files:** the three lazy-loaded libs still exist locally
+  and are now fetched from the same relative paths the static tags used;
+  `node --check` passes on all of them (below), so a missing-file failure
+  would surface as the existing "Could not make the QR/ZIP" alerts, not a
+  silent break.
+
+### Tests (exact results)
+
+Extended `tests/run-tests.js`: the rich stub gained child/attribute
+tracking, created-element recording, `document.head`/`hidden`, and a
+Map-backed fake IndexedDB (compound keys + index, async completion — it
+does not model on-disk serialization). 13 new labelled `source pass4:`
+pins (labels, live regions, drop-zone keyboard, focus/reduced-motion,
+contrast, progressbar+throttle wiring, outbox single-read, lazy libs,
+scan downscale, partial format, panel caps, button names, landmark/media)
+and 8 new behavioural `pass4 behaviour:` checks (paint-throttle write
+counts, receiver onChunk paint count, log cap, chat cap, ensureLib
+single-injection/cache, partial append-once + reload round-trip, legacy
+v2 partial load, contact-button naming).
+
+- Baseline (pass-3 tree): `node tests/run-tests.js` → **54 passed, 0 failed**.
+- After this pass: `node tests/run-tests.js` → **75 passed, 0 failed**
+  (exit 0), in the tree and in a fresh copy (`.scratch/fresh`, removed
+  after the run).
+- `node --check` → OK for `background.js`, `popup.js`, `transfer.js`,
+  `tests/run-tests.js`, and all four bundled libs (8 files).
+- Headless Chrome 158 `--dump-dom` on `transfer.html` via `file://`
+  rendered the edited page (`<main>` landmark, focusable drop zone,
+  labelled peer input, 2 live regions present in the DOM dump) and on
+  `popup.html` (live region present). `--load-extension` again did not
+  produce a runnable extension context on this machine (passes 1–3).
+
+## Unverified (fourth pass, plainly)
+
+- **Real-browser IndexedDB v2→v3 upgrade and `partialChunks` behaviour
+  are unverified.** The append-format logic is pinned against the fake
+  IDB in tests; a real Chrome upgrade of an existing v2 database
+  (preserving `outbox`/`partials` data while adding the compound-key
+  store + index), real structured-clone costs, and resume after a genuine
+  crash mid-download have not been run. Legacy-record loading is pinned
+  only against the fake.
+- **Lazy script injection in the MV3 extension page is unverified**
+  end-to-end: `ensureLib` is pinned in the stub (one injection, cached
+  promise, onload resolution), but loading `lib/jsqr.js` etc. via a
+  dynamically inserted `<script>` under the real MV3 CSP, and the
+  resulting Scan QR / Show QR / folder-ZIP flows with a camera and a live
+  peer, have not been run in Chrome here.
+- **No screen reader was run.** Live-region, label, progressbar and
+  button-name fixes are pinned structurally (attributes present, names
+  computed as intended in stubs); whether announcements arrive at the
+  intended moments in a real SR + Chrome pair is untested. Progress-bar
+  paint cadence (5/s) and the 640 px scan trade-off likewise have no
+  visual/camera verification here.
+- **Extension flows in a real browser remain unverified** from passes 1–3
+  (two-browser connect/send/resume/multi-send/QR/right-click/TURN), now
+  including them under the I1–I5 changes. Pins here are vm-behavioural for
+  the pure/throttled/IDB-fake logic and source-level for DOM wiring.
+- No build step exists for this repo; nothing was built or faked. No git
+  commands were run against remotes; nothing was committed.

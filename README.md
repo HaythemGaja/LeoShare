@@ -264,7 +264,7 @@ Queued files wait safely on the sender — closing the tab does not lose them.
   bundled libs). Manifest is v1.6.0. Every element id the code uses was
   verified present in transfer.html and popup.html. All script sources
   are local files that exist — no remote/CDN scripts.
-- `node tests/run-tests.js` — 54 passed, 0 failed (Node, no dependencies):
+- `node tests/run-tests.js` — 75 passed, 0 failed (Node, no dependencies):
   pure-helper behaviour, behavioural pins for the inbound-trust,
   chunk-cap and path-sanitiser fixes, plus source-level pins for the
   DOM-wiring fixes. Live two-browser flows remain untested here (below).

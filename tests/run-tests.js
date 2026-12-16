@@ -271,32 +271,154 @@ check('source: element ids in JS all exist in transfer.html', () => {
   assert.deepStrictEqual(missing, []);
 });
 
+// ---------- fourth-pass pins (performance + accessibility) ----------
+const popupHtmlSrc = fs.readFileSync(path.join(root, 'popup.html'), 'utf8');
+check('source pass4: every visible form control has an accessible name', () => {
+  for (const docSrc of [htmlSrc, popupHtmlSrc]) {
+    for (const m of docSrc.matchAll(/<(?:input|select|textarea)\b[^>]*>/g)) {
+      const tag = m[0];
+      if (/display:\s*none/.test(tag)) continue; // hidden file inputs behind labelled buttons
+      const idm = tag.match(/id="([^"]+)"/);
+      const id = idm && idm[1];
+      const ok = /aria-label/.test(tag) || (id && docSrc.includes('for="' + id + '"')) || id === 'autoAccept';
+      assert.ok(ok, 'unlabelled control: ' + tag.slice(0, 90));
+    }
+  }
+});
+check('source pass4: live regions announce status, chat and popup copy feedback', () => {
+  assert.ok((htmlSrc.match(/aria-live="polite"/g) || []).length >= 2, 'transfer live regions missing');
+  assert.ok(popupHtmlSrc.includes('aria-live="polite"'), 'popup live region missing');
+  assert.ok(htmlSrc.includes('id="dot" aria-hidden="true"'), 'decorative status dot not aria-hidden');
+});
+check('source pass4: drop zone is keyboard operable', () => {
+  assert.ok(/id="dropZone" tabindex="0" role="button"/.test(htmlSrc), 'dropZone not a focusable button');
+  assert.ok(transferSrc.includes("dz.addEventListener('keydown'"), 'dropZone keydown handler missing');
+});
+check('source pass4: focus-visible and reduced-motion CSS present', () => {
+  assert.ok(htmlSrc.includes(':focus-visible'), 'no :focus-visible styling');
+  assert.ok(htmlSrc.includes('prefers-reduced-motion'), 'no reduced-motion handling');
+});
+check('source pass4: failing contrast colours replaced', () => {
+  for (const s of [htmlSrc, popupHtmlSrc, transferSrc]) assert.ok(!s.includes('#64748b'), 'low-contrast #64748b remains');
+  assert.ok(/\.badge\.offline \{ background: #334155; color: #cbd5e1; \}/.test(htmlSrc), 'badge.offline colour not raised');
+});
+check('source pass4: progress bars are progressbars and paints throttled', () => {
+  assert.ok((transferSrc.match(/role="progressbar"/g) || []).length >= 3, 'progressbar templates missing');
+  assert.ok(transferSrc.includes('paintProgress(rec, rec.received'), 'receiver not using throttled painter');
+  assert.ok(transferSrc.includes('paintProgress(item, item.sent'), 'pump not using throttled painter');
+});
+check('source pass4: queue render does not re-read outbox to count', () => {
+  assert.ok(transferSrc.includes('await syncOutboxCount(all);'), 'preloaded outbox count missing');
+});
+check('source pass4: optional libs lazy-load, peerjs stays eager', () => {
+  for (const f of ['lib/jsqr.js', 'lib/jszip.min.js', 'lib/qrcode.min.js']) {
+    assert.ok(!htmlSrc.includes('src="' + f + '"'), f + ' still eagerly loaded');
+    assert.ok(transferSrc.includes("ensureLib('" + f + "')"), f + ' not loaded on demand');
+  }
+  assert.ok(htmlSrc.includes('src="lib/peerjs.min.js"'), 'peerjs script removed');
+});
+check('source pass4: QR scan downscales frames and skips hidden tab', () => {
+  assert.ok(transferSrc.includes('640 / Math.max(video.videoWidth'), 'scan not downscaled');
+  assert.ok(transferSrc.includes('willReadFrequently'), 'scan canvas not willReadFrequently');
+  assert.ok(transferSrc.includes('document.hidden'), 'scan does not skip hidden tab');
+});
+check('source pass4: partial meta records carry no inline chunks; batches appended', () => {
+  assert.ok(transferSrc.includes("indexedDB.open('leoshare-db', 3)"), 'db version not bumped');
+  assert.ok(transferSrc.includes("createObjectStore('partialChunks'"), 'partialChunks store missing');
+  const save = blockOf('async function savePartial(id) {');
+  assert.ok(save.includes('partialChunkPut({ id, seq, bufs: rec.chunks.slice(from, end) })'), 'append batch missing');
+  assert.ok(!save.includes('chunks: rec.chunks'), 'meta record still carries inline chunks');
+});
+check('source pass4: long-lived panels capped', () => {
+  assert.ok((transferSrc.match(/MAX_LOG_LINES/g) || []).length >= 3, 'cap constant not used by log + messages');
+});
+check('source pass4: dynamic row buttons carry subject aria-labels', () => {
+  const n = (transferSrc.match(/setAttribute\('aria-label'/g) || []).length;
+  assert.ok(n >= 10, 'only ' + n + ' aria-label sites');
+});
+check('source pass4: main landmark and named media', () => {
+  assert.ok(htmlSrc.includes('<main class="wrap">'), 'no main landmark');
+  assert.ok(transferSrc.includes('previewHtml(meta.preview, meta.name)'), 'preview img not named by file');
+  assert.ok(transferSrc.includes('alt="${escapeHtml(rec.meta.name)}"'), 'received img alt not filename');
+});
+
 // ---------- third-pass behavioural pins (rich DOM stubs) ----------
 // A second transfer.js instance whose elements persist per id/selector and
 // whose events/timers/clipboard writes are observable, so the inbound-trust
 // and chunk-cap fixes run for real instead of by source grep.
 function richEl() {
   const el = {
-    style: {}, dataset: {}, _handlers: {}, _qs: {},
+    style: {}, dataset: {}, _handlers: {}, _qs: {}, _attrs: {}, _parent: null, children: [],
     textContent: '', innerHTML: '', value: '', checked: false, disabled: false, className: '',
     classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); } },
     addEventListener(ev, fn) { this._handlers[ev] = fn; },
     querySelector(sel) { if (!this._qs[sel]) this._qs[sel] = richEl(); return this._qs[sel]; },
     querySelectorAll() { return []; },
-    appendChild() {}, prepend() {}, remove() {}, click() {}, focus() {}, scrollIntoView() {},
-    setAttribute() {}, getAttribute() { return null; }
+    appendChild(c) { c._parent = this; this.children.push(c); return c; },
+    prepend(c) { c._parent = this; this.children.unshift(c); return c; },
+    remove() { if (this._parent) { const i = this._parent.children.indexOf(this); if (i >= 0) this._parent.children.splice(i, 1); this._parent = null; } },
+    click() {}, focus() {}, scrollIntoView() {},
+    setAttribute(k, v) { this._attrs[k] = v; }, getAttribute(k) { return k in this._attrs ? this._attrs[k] : null; }
   };
   return el;
 }
+// Minimal Map-backed IndexedDB fake for the rich loader: supports the
+// stores/keyPaths/index the app uses (compound keys included) with
+// async request completion. It does not model on-disk serialization,
+// so browser IDB behaviour stays unverified (noted in CHANGES-EMBER).
+function makeFakeIDB() {
+  const stores = new Map();
+  function keyStr(store, rec, key) {
+    if (key !== undefined) return JSON.stringify(key);
+    const kp = store.keyPath;
+    return JSON.stringify(Array.isArray(kp) ? kp.map((f) => rec[f]) : rec[kp]);
+  }
+  function storeApi(store) {
+    const fire = (result) => { const r = { result, error: null, onsuccess: null, onerror: null }; queueMicrotask(() => { if (r.onsuccess) r.onsuccess(); }); return r; };
+    return {
+      put(rec) { store.rows.set(keyStr(store, rec), rec); return fire(JSON.parse(keyStr(store, rec))); },
+      add(rec) { return this.put(rec); },
+      get(k) { return fire(store.rows.get(JSON.stringify(k))); },
+      delete(k) { store.rows.delete(JSON.stringify(k)); return fire(undefined); },
+      getAll() { return fire([...store.rows.values()]); },
+      getAllKeys() { return fire([...store.rows.keys()].map((k) => JSON.parse(k))); },
+      createIndex(name) { store.indexes.add(name); },
+      index() {
+        const match = (k) => [...store.rows.values()].filter((rec) => rec.id === k);
+        return {
+          getAll(k) { return fire(match(k)); },
+          getAllKeys(k) { return fire(match(k).map((rec) => [rec.id, rec.seq])); }
+        };
+      }
+    };
+  }
+  const db = {
+    objectStoreNames: { contains: (n) => stores.has(n) },
+    createObjectStore(name, opts) { const s = { keyPath: opts.keyPath, rows: new Map(), indexes: new Set() }; stores.set(name, s); return storeApi(s); },
+    transaction(name) { const s = stores.get(name); return { objectStore: () => storeApi(s) }; }
+  };
+  return {
+    _stores: stores,
+    open() {
+      const r = { result: db, error: null, onsuccess: null, onerror: null, onupgradeneeded: null };
+      queueMicrotask(() => { if (r.onupgradeneeded) r.onupgradeneeded(); if (r.onsuccess) r.onsuccess(); });
+      return r;
+    }
+  };
+}
 function loadAppRich() {
-  const byId = {}, store = {}, clipWrites = [], timers = [];
+  const byId = {}, store = {}, clipWrites = [], timers = [], created = [];
+  const fakeIdb = makeFakeIDB();
   const sandbox = {
     console, crypto, URL, Uint8Array, Set, Map, Promise, Date, Math, JSON, String, Number, Array, Object, RegExp, ArrayBuffer,
+    indexedDB: fakeIdb,
     document: {
       getElementById(id) { if (!byId[id]) byId[id] = richEl(); return byId[id]; },
-      createElement() { return richEl(); },
+      createElement() { const el = richEl(); created.push(el); return el; },
       querySelectorAll() { return []; },
       body: richEl(),
+      head: richEl(),
+      hidden: false,
       addEventListener() {}
     },
     chrome: {
@@ -318,8 +440,8 @@ function loadAppRich() {
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   const src = fs.readFileSync(path.join(root, 'transfer.js'), 'utf8');
-  vm.runInContext(src + '\n;globalThis.__api = { onHello, onFileMeta, onChunk, onClipboard, getContact, connectTo, incoming, _setPeer: (p) => { peer = p; }, _setMyId: (v) => { myId = v; } };', sandbox, { filename: 'transfer.js' });
-  return { api: sandbox.__api, clipWrites, clearTimers() { for (const t of timers) clearTimeout(t); } };
+  vm.runInContext(src + '\n;globalThis.__api = { onHello, onFileMeta, onChunk, onClipboard, getContact, connectTo, incoming, paintProgress, log, addMessage, ensureLib, savePartial, loadPartials, partials, _setPeer: (p) => { peer = p; }, _setMyId: (v) => { myId = v; } };', sandbox, { filename: 'transfer.js' });
+  return { api: sandbox.__api, clipWrites, byId, created, idb: fakeIdb, clearTimers() { for (const t of timers) clearTimeout(t); } };
 }
 function fakeConn(peer) {
   return { peer, open: true, handlers: {}, sent: [],
@@ -370,6 +492,90 @@ async function richChecks() {
       assert.strictEqual(rec.received, 100);
       assert.strictEqual(rec.chunks.length, 1);
       assert.strictEqual(rec.chunks[0].byteLength, 100);
+    });
+    await checkAsync('pass4 behaviour: progress paints throttle per-chunk DOM writes', async () => {
+      let widthWrites = 0, textWrites = 0;
+      const style = new Proxy({}, { set(t, k, v) { if (k === 'width') widthWrites++; t[k] = v; return true; } });
+      let txt = '';
+      const pctEl = {};
+      Object.defineProperty(pctEl, 'textContent', { get() { return txt; }, set(v) { textWrites++; txt = v; } });
+      const attrs = {};
+      const rec = { bar: { style }, barWrap: { setAttribute(k, v) { attrs[k] = v; } }, pctEl, _paintAt: 0 };
+      for (let i = 1; i <= 640; i++) R.paintProgress(rec, i * 16384, 100 * 1024 * 1024);
+      assert.ok(widthWrites <= 2, widthWrites + ' bar writes for 640 chunks');
+      assert.ok(textWrites <= 2, textWrites + ' text writes for 640 chunks');
+      rec._paintAt -= 1000;
+      R.paintProgress(rec, 640 * 16384, 100 * 1024 * 1024);
+      assert.ok(widthWrites >= 2, 'paint after the throttle window did not happen');
+      assert.strictEqual(attrs['aria-valuenow'], String(Math.round((640 * 16384) / (100 * 1024 * 1024) * 100)));
+    });
+    await checkAsync('pass4 behaviour: receiver onChunk paints at most a few times per 100 chunks', async () => {
+      let w = 0;
+      const style = new Proxy({}, { set(t, k, v) { if (k === 'width') w++; t[k] = v; return true; } });
+      const rec = { meta: { id: 'f-thr4', size: 10 * 1024 * 1024, name: 'x.bin' }, chunks: [], received: 0, accepted: true, done: false, fromPeer: 'leo-thr001', bar: { style }, pctEl: { textContent: '' }, lastSaved: 0 };
+      R.incoming.set('f-thr4', rec);
+      const c = fakeConn('leo-thr001');
+      for (let i = 0; i < 100; i++) R.onChunk(new ArrayBuffer(16384), c);
+      assert.strictEqual(rec.received, 100 * 16384);
+      assert.ok(w <= 2, w + ' bar writes for 100 chunks (was 100)');
+    });
+    await checkAsync('pass4 behaviour: activity log DOM is capped', async () => {
+      for (let i = 0; i < 300; i++) R.log('pass4 cap probe ' + i);
+      const logEl = rich.byId.log;
+      assert.ok(logEl.children.length <= 200, logEl.children.length + ' log children');
+      assert.ok(logEl.children[logEl.children.length - 1].textContent.includes('pass4 cap probe 299'), 'newest log line missing');
+    });
+    await checkAsync('pass4 behaviour: chat message DOM is capped', async () => {
+      for (let i = 0; i < 250; i++) R.addMessage('probe ' + i, 'them');
+      const list = rich.byId.messages;
+      assert.ok(list.children.length <= 200, list.children.length + ' message children');
+    });
+    await checkAsync('pass4 behaviour: ensureLib loads once per src and caches', async () => {
+      const before = rich.created.filter((e) => e.src === 'lib/jsqr.js').length;
+      const p1 = R.ensureLib('lib/jsqr.js');
+      const p2 = R.ensureLib('lib/jsqr.js');
+      assert.strictEqual(p1, p2, 'ensureLib did not cache the per-src promise');
+      const mine = rich.created.filter((e) => e.src === 'lib/jsqr.js');
+      assert.strictEqual(mine.length, before + 1, 'ensureLib injected more than one script element');
+      mine[mine.length - 1].onload();
+      await p1;
+    });
+    await checkAsync('pass4 behaviour: partial saves append batches once each and reload round-trips', async () => {
+      const pc = fakeConn('leo-part001');
+      R.onFileMeta({ id: 'f-part4', name: 'big.bin', size: 4 * 1024 * 1024, mime: 'application/octet-stream', path: 'big.bin', folder: '' }, pc);
+      const rec = R.incoming.get('f-part4');
+      rec.el._qs['.accept']._handlers.click();
+      const tick = () => new Promise((r) => setTimeout(r, 0));
+      for (let i = 0; i < 3; i++) { R.onChunk(new ArrayBuffer(1024 * 1024), pc); await tick(); await tick(); }
+      const metaRows = [...rich.idb._stores.get('partials').rows.values()].filter((r) => r.id === 'f-part4');
+      assert.strictEqual(metaRows.length, 1, 'meta record missing');
+      assert.ok(!('chunks' in metaRows[0]), 'meta record still carries inline chunks');
+      assert.strictEqual(metaRows[0].batchesSaved, 3, 'batchesSaved=' + metaRows[0].batchesSaved);
+      const batchRows = [...rich.idb._stores.get('partialChunks').rows.values()].filter((r) => r.id === 'f-part4');
+      const persisted = batchRows.reduce((n, r) => n + r.bufs.reduce((x, b) => x + b.byteLength, 0), 0);
+      assert.strictEqual(persisted, 3 * 1024 * 1024, 'persisted bytes=' + persisted + ' (append-once violated)');
+      R.partials.delete('f-part4');
+      await R.loadPartials();
+      const kept = R.partials.get('f-part4');
+      assert.ok(kept, 'partial not kept after reload');
+      assert.strictEqual(kept.received, 3 * 1024 * 1024);
+      assert.strictEqual(kept.chunks.reduce((n, b) => n + b.byteLength, 0), 3 * 1024 * 1024);
+    });
+    await checkAsync('pass4 behaviour: legacy inline-chunk partial records still load', async () => {
+      await R.loadPartials(); // forces DB open/upgrade so the stores exist
+      const store = rich.idb._stores.get('partials');
+      store.rows.set(JSON.stringify('f-legacy4'), { id: 'f-legacy4', meta: { id: 'f-legacy4', name: 'old.bin', size: 4 * 1024 * 1024 }, chunks: [new ArrayBuffer(1024 * 1024)], received: 1024 * 1024 });
+      R.partials.delete('f-legacy4');
+      await R.loadPartials();
+      const kept = R.partials.get('f-legacy4');
+      assert.ok(kept, 'legacy partial not loaded');
+      assert.strictEqual(kept.received, 1024 * 1024);
+      assert.strictEqual(kept.persistedChunks, 0, 'legacy partial must re-persist from chunk 0 on its first new save');
+    });
+    await checkAsync('pass4 behaviour: contact row buttons are named by contact', async () => {
+      const chats = rich.created.filter((e) => e.textContent === 'Chat');
+      assert.ok(chats.length >= 1, 'no Chat buttons rendered');
+      for (const b of chats) assert.ok(/^Chat with .+/.test(b._attrs['aria-label'] || ''), 'Chat aria-label=' + b._attrs['aria-label']);
     });
   } finally {
     rich.clearTimers();

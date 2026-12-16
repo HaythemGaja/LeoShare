@@ -68,16 +68,26 @@ let scanStream = null, scanTimer = null;
 // v1.4: suppress identical log lines repeated within 10 s — the v1.3
 // field log was full of "Already connecting…" / "Waiting for the data
 // channel…" repeated every few seconds, which hid the real signal.
+const MAX_LOG_LINES = 200;
 const lastLogAt = {};
 function log(msg, cls) {
   const now = Date.now();
   if (lastLogAt[msg] && now - lastLogAt[msg] < 10000) return;
   lastLogAt[msg] = now;
+  // Prune dedup timestamps whose 10 s window has expired so the map
+  // cannot grow without bound over a long session.
+  if (Object.keys(lastLogAt).length > 1000) {
+    for (const k of Object.keys(lastLogAt)) if (now - lastLogAt[k] >= 10000) delete lastLogAt[k];
+  }
   const t = new Date().toLocaleTimeString();
   const div = document.createElement('div');
   if (cls) div.className = cls;
   div.textContent = `[${t}] ${msg}`;
   logEl.appendChild(div);
+  // Cap the DOM nodes: this tab is meant to stay open for days, and
+  // every distinct line otherwise lives in the page forever (and each
+  // append forces a scrollHeight layout via the scroll below).
+  while (logEl.children && logEl.children.length > MAX_LOG_LINES) logEl.children[0].remove();
   logEl.scrollTop = logEl.scrollHeight;
 }
 // How long to wait for a data channel to open before treating the peer
@@ -90,6 +100,20 @@ function fmtBytes(n) {
   return (n / (1024 * 1024 * 1024)).toFixed(2) + ' GB';
 }
 function fmtSpeed(bps) { return fmtBytes(bps) + '/s'; }
+// Progress paints are throttled to 5/s (the final 100% always paints):
+// at 16 KB chunks a 100 MB file is 6,400 chunks, and writing the bar
+// width + percent text on every chunk forces layout 6,400 times. The
+// bar's .2s CSS transition keeps a 200 ms cadence looking smooth.
+function paintProgress(rec, received, size, suffix) {
+  if (!rec || !size) return;
+  const pct = Math.min(100, (received / size) * 100);
+  const now = Date.now();
+  if (pct < 100 && rec._paintAt && now - rec._paintAt < 200) return;
+  rec._paintAt = now;
+  if (rec.bar) rec.bar.style.width = pct.toFixed(1) + '%';
+  if (rec.barWrap && rec.barWrap.setAttribute) rec.barWrap.setAttribute('aria-valuenow', String(Math.round(pct)));
+  if (rec.pctEl) rec.pctEl.textContent = pct.toFixed(0) + '% · ' + fmtBytes(received) + ' / ' + fmtBytes(size) + (suffix || '');
+}
 function fmtTime(ts) { try { return new Date(ts).toLocaleString(); } catch (e) { return String(ts); } }
 function makeId() {
   const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -234,12 +258,12 @@ async function makePreview(file) {
   } catch (e) {}
   return null;
 }
-function previewHtml(preview) {
+function previewHtml(preview, name) {
   if (!preview) return '';
   // preview.data comes from the remote peer — only accept the data
   // URLs this app itself generates, and escape the attribute anyway,
   // so a crafted file-meta cannot break out of the src attribute.
-  if (preview.kind === 'image' && typeof preview.data === 'string' && /^data:image\/(jpeg|png|gif|webp);base64,[a-z0-9+/=]+$/i.test(preview.data)) return `<div class="preview"><img src="${escapeHtml(preview.data)}" alt="preview"></div>`;
+  if (preview.kind === 'image' && typeof preview.data === 'string' && /^data:image\/(jpeg|png|gif|webp);base64,[a-z0-9+/=]+$/i.test(preview.data)) return `<div class="preview"><img src="${escapeHtml(preview.data)}" alt="${name ? escapeHtml(name) + ' preview' : 'preview'}"></div>`;
   if (preview.kind === 'text' && preview.data) return `<div class="preview"><pre>${escapeHtml(preview.data)}</pre></div>`;
   return '';
 }
@@ -328,7 +352,7 @@ function renderContacts() {
   const sorted = [...contacts].sort((a, b) => (b.lastSeen || 0) - (a.lastSeen || 0));
   if (!sorted.length) {
     list.innerHTML = '<p class="empty">No contacts yet. Connect to a device once, or add one above.</p>';
-    multi.innerHTML = '<span style="font-size:12px;color:#64748b">No contacts yet.</span>';
+    multi.innerHTML = '<span style="font-size:12px;color:#94a3b8">No contacts yet.</span>';
     return;
   }
   list.innerHTML = '';
@@ -350,23 +374,27 @@ function renderContacts() {
     // Tap the row itself to select this contact and start chatting/sending.
     row.addEventListener('click', () => selectContact(c.code));
     const actions = row.querySelector('.row-actions');
-    const mk = (label, cls, fn) => {
+    const mk = (label, cls, fn, ariaLabel) => {
       const b = document.createElement('button');
       b.className = 'small ' + (cls || 'ghost'); b.textContent = label;
+      // Every contact row has identically-worded buttons; without this
+      // a screen-reader / voice-control user hears "Chat, Chat, Chat…"
+      // with no way to tell which device each one acts on.
+      if (ariaLabel) b.setAttribute('aria-label', ariaLabel);
       b.addEventListener('click', (e) => { e.stopPropagation(); fn(); }); actions.appendChild(b); return b;
     };
-    mk('Chat', '', () => selectContact(c.code, 'chat'));
-    mk('Send file', '', () => selectContact(c.code, 'file'));
+    mk('Chat', '', () => selectContact(c.code, 'chat'), 'Chat with ' + (c.name || c.code));
+    mk('Send file', '', () => selectContact(c.code, 'file'), 'Send a file to ' + (c.name || c.code));
     mk('Rename', 'ghost', async () => {
       const name = prompt('Name for ' + c.code + ':', c.name || '');
       if (name && name.trim()) await upsertContact(c.code, { name: name.trim() });
-    });
+    }, 'Rename contact ' + (c.name || c.code));
     mk('Remove', 'danger', async () => {
       if (confirm('Remove ' + (c.name || c.code) + ' from contacts?')) {
         if (selectedContact === c.code) { selectedContact = null; updateActiveBar(); }
         await removeContact(c.code);
       }
-    });
+    }, 'Remove contact ' + (c.name || c.code) + ' from contacts');
     list.appendChild(row);
   }
   // Keep the Send-to select on the selected contact after a re-render.
@@ -474,6 +502,7 @@ function renderHistory() {
     if (h.direction === 'sent') {
       const b = document.createElement('button');
       b.className = 'small ghost'; b.textContent = 'Send again…';
+      b.setAttribute('aria-label', 'Send ' + h.name + ' again to ' + (h.peerName || h.peer));
       b.addEventListener('click', () => {
         pendingResendTarget = h.peer;
         $('fileInput').click();
@@ -484,6 +513,7 @@ function renderHistory() {
     if (h.direction === 'received' && receivedBlobs.has(h.fileId)) {
       const b = document.createElement('button');
       b.className = 'small ghost'; b.textContent = 'Save again';
+      b.setAttribute('aria-label', 'Save ' + h.name + ' again');
       b.addEventListener('click', () => {
         const r = receivedBlobs.get(h.fileId);
         const a = document.createElement('a'); a.href = r.url; a.download = safeDownloadName(r.name); a.click();
@@ -517,16 +547,19 @@ function renderClipboard() {
     const actions = row.querySelector('.row-actions');
     const copyBtn = document.createElement('button');
     copyBtn.className = 'small ghost'; copyBtn.textContent = 'Copy';
+    copyBtn.setAttribute('aria-label', 'Copy clipboard text: ' + (item.text || '').slice(0, 80));
     copyBtn.addEventListener('click', async () => { await navigator.clipboard.writeText(item.text); copyBtn.textContent = 'Copied ✓'; setTimeout(() => { copyBtn.textContent = 'Copy'; }, 1500); });
     actions.appendChild(copyBtn);
     if (isUrl) {
       const openBtn = document.createElement('button');
       openBtn.className = 'small'; openBtn.textContent = 'Open link';
+      openBtn.setAttribute('aria-label', 'Open link: ' + item.text);
       openBtn.addEventListener('click', () => window.open(item.text, '_blank'));
       actions.appendChild(openBtn);
     }
     const sendBtn = document.createElement('button');
     sendBtn.className = 'small ghost'; sendBtn.textContent = 'Send again';
+    sendBtn.setAttribute('aria-label', 'Send this clipboard text to ' + (item.peerName || item.peer || 'the other device') + ' again');
     sendBtn.addEventListener('click', () => { $('clipText').value = item.text; sendClipboardText(item.text, item.peer); });
     actions.appendChild(sendBtn);
     list.appendChild(row);
@@ -538,10 +571,14 @@ let dbPromise = null;
 function openDB() {
   if (dbPromise) return dbPromise;
   dbPromise = new Promise((resolve, reject) => {
-    const req = indexedDB.open('leoshare-db', 2);
+    const req = indexedDB.open('leoshare-db', 3);
     req.onupgradeneeded = () => {
       if (!req.result.objectStoreNames.contains('outbox')) req.result.createObjectStore('outbox', { keyPath: 'id' });
       if (!req.result.objectStoreNames.contains('partials')) req.result.createObjectStore('partials', { keyPath: 'id' });
+      if (!req.result.objectStoreNames.contains('partialChunks')) {
+        const s = req.result.createObjectStore('partialChunks', { keyPath: ['id', 'seq'] });
+        s.createIndex('byId', 'id');
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -563,12 +600,51 @@ const idbDelete = (id) => idbTx('outbox', 'readwrite', (s) => s.delete(id));
 const idbGetAll = () => idbTx('outbox', 'readonly', (s) => s.getAll());
 const idbGet = (id) => idbTx('outbox', 'readonly', (s) => s.get(id));
 const partialPut = (rec) => idbTx('partials', 'readwrite', (s) => s.put(rec));
-const partialDelete = (id) => idbTx('partials', 'readwrite', (s) => s.delete(id));
 const partialGetAll = () => idbTx('partials', 'readonly', (s) => s.getAll());
+// Partial bytes live in append-only batch records (`partialChunks`,
+// one batch per ~1 MB saved) instead of one growing record rewritten
+// on every save: rewriting the whole record each MB writes
+// size^2/(2 MB) bytes in total (5,050 MB for a 100 MB file, with a
+// full structured clone on the main thread at every step), while
+// appends persist each byte once. Legacy v2 `partials` records that
+// carry an inline `chunks` array still load (see loadPartials).
+const partialChunkPut = (rec) => idbTx('partialChunks', 'readwrite', (s) => s.put(rec));
+async function partialChunksFor(id) {
+  const db = await openDB();
+  return new Promise((resolve, reject) => {
+    const req = db.transaction('partialChunks').objectStore('partialChunks').index('byId').getAll(id);
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+async function partialChunksDelete(id) {
+  const db = await openDB();
+  const keys = await new Promise((resolve, reject) => {
+    const req = db.transaction('partialChunks').objectStore('partialChunks').index('byId').getAllKeys(id);
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+  for (const k of keys) {
+    await new Promise((resolve, reject) => {
+      const req = db.transaction('partialChunks', 'readwrite').objectStore('partialChunks').delete(k);
+      req.onsuccess = () => resolve();
+      req.onerror = () => reject(req.error);
+    });
+  }
+}
+// Deletes the meta record and every appended batch for a partial.
+// (Callers treat this best-effort, as before: a failure is caught by
+// them and at worst leaves an orphan record cleaned up at load.)
+const partialDelete = async (id) => {
+  await idbTx('partials', 'readwrite', (s) => s.delete(id));
+  try { await partialChunksDelete(id); } catch (e) {}
+};
 
-async function syncOutboxCount() {
+async function syncOutboxCount(preloaded) {
   try {
-    const all = await idbGetAll();
+    // renderOutbox already fetched every record once; re-reading the
+    // whole outbox just to count queued rows doubled that work.
+    const all = preloaded || await idbGetAll();
     const queued = all.filter((r) => r.status === 'queued' || r.status === 'sending').length;
     await chrome.storage.local.set({ leoShareOutboxCount: queued });
     $('queueCount').textContent = queued ? `(${queued} waiting)` : '';
@@ -578,9 +654,30 @@ async function loadPartials() {
   try {
     const all = await partialGetAll();
     for (const p of all) {
-      if (p.meta && p.received > 0 && p.received < p.meta.size) {
-        partials.set(p.id, { meta: p.meta, chunks: p.chunks || [], received: p.received });
-        log(`Resumable partial kept: ${p.meta.name} (${fmtBytes(p.received)} / ${fmtBytes(p.meta.size)})`);
+      // Legacy (v2) records carry bytes inline in `chunks`; current
+      // records carry only meta + counts and the bytes are the
+      // appended `partialChunks` batches written so far. The kept
+      // count is recomputed from the batches actually present, so a
+      // crash between a batch put and its meta put resumes from the
+      // bytes on disk, never from a count that overstates them.
+      const legacy = Array.isArray(p.chunks);
+      let chunks = legacy ? p.chunks : null;
+      let batchesSaved = p.batchesSaved || 0;
+      if (!chunks) {
+        try {
+          const recs = (await partialChunksFor(p.id)).filter((r) => r.seq < batchesSaved).sort((a, b) => a.seq - b.seq);
+          chunks = [];
+          for (const r of recs) for (const b of r.bufs || []) chunks.push(b);
+          batchesSaved = recs.length;
+        } catch (e) { chunks = null; }
+      }
+      const actual = chunks ? chunks.reduce((n, b) => n + (b.byteLength || 0), 0) : 0;
+      if (p.meta && actual > 0 && actual < p.meta.size) {
+        // persistedChunks is 0 for legacy records: their first new
+        // save re-persists every chunk as batch 0 (see savePartial),
+        // so nothing is lost in the format switch.
+        partials.set(p.id, { meta: p.meta, chunks, received: actual, batchesSaved: legacy ? 0 : batchesSaved, persistedChunks: legacy ? 0 : chunks.length });
+        log(`Resumable partial kept: ${p.meta.name} (${fmtBytes(actual)} / ${fmtBytes(p.meta.size)})`);
       } else {
         // Complete (file-end lost), empty, or corrupt records are not
         // resumable — delete them instead of leaving a full copy of
@@ -594,7 +691,23 @@ async function loadPartials() {
 async function savePartial(id) {
   const rec = incoming.get(id);
   if (!rec || rec.done) return;
-  try { await partialPut({ id, meta: rec.meta, chunks: rec.chunks, received: rec.received }); } catch (e) {}
+  try {
+    // Append only the chunks not yet persisted, as one new batch
+    // record; the meta record stays tiny (no bytes). `end` is captured
+    // before the await: chunks arriving during it are persisted by a
+    // later save, and claiming them saved here would leave a hole in
+    // the resumed file. Concurrent saves reuse the same seq with a
+    // superset slice, which overwrites harmlessly in IDB order.
+    const from = rec._savedChunks || 0;
+    const end = rec.chunks.length;
+    if (end > from) {
+      const seq = rec._savedBatches || 0;
+      await partialChunkPut({ id, seq, bufs: rec.chunks.slice(from, end) });
+      rec._savedChunks = Math.max(rec._savedChunks || 0, end);
+      rec._savedBatches = Math.max(rec._savedBatches || 0, seq + 1);
+    }
+    await partialPut({ id, meta: rec.meta, received: rec.received, chunksSaved: rec._savedChunks || from, batchesSaved: rec._savedBatches || 0 });
+  } catch (e) {}
 }
 
 // ---------- Outbox rendering / queueing ----------
@@ -603,7 +716,7 @@ async function renderOutbox() {
   let all = [];
   try { all = await idbGetAll(); } catch (e) { all = []; }
   all.sort((a, b) => a.queuedAt - b.queuedAt);
-  await syncOutboxCount();
+  await syncOutboxCount(all);
   if (!all.length) { list.innerHTML = '<p class="empty">Queue is empty.</p>'; return; }
   list.innerHTML = '';
   for (const r of all) {
@@ -617,17 +730,18 @@ async function renderOutbox() {
       <div class="row-meta">To ${escapeHtml(r.toName || r.to)} · queued ${fmtTime(r.queuedAt)}${r.path && r.path !== r.name ? ' · ' + escapeHtml(r.path) : ''}${r.status === 'queued' ? ' · will send automatically when they come online' : ''}</div>
       <div class="row-actions"></div>`;
     const actions = row.querySelector('.row-actions');
-    const mk = (label, cls, fn, disabled) => {
+    const mk = (label, cls, fn, disabled, ariaLabel) => {
       const b = document.createElement('button');
       b.className = 'small ' + (cls || 'ghost'); b.textContent = label; b.disabled = !!disabled;
+      if (ariaLabel) b.setAttribute('aria-label', ariaLabel);
       b.addEventListener('click', fn); actions.appendChild(b);
     };
     mk('Send now', '', async () => {
       if (!getConn(r.to)) { log('Send now: connecting to ' + (r.toName || r.to) + '…'); connectTo(r.to); if (await waitForOpen(r.to, WAIT_OPEN_MS)) await flushOutbox(r.to); else await renderOutbox(); return; }
       if (!getConn(r.to).open) { alert('Still connecting to ' + (r.toName || r.to) + ' — the data channel isn’t open yet. Wait a few seconds; queued files send automatically when it opens.'); return; }
       await flushOutbox(r.to);
-    }, r.status === 'delivered');
-    mk('Remove', 'danger', async () => { await idbDelete(r.id); renderOutbox(); });
+    }, r.status === 'delivered', 'Send ' + r.name + ' to ' + (r.toName || r.to) + ' now');
+    mk('Remove', 'danger', async () => { await idbDelete(r.id); renderOutbox(); }, false, 'Remove ' + r.name + ' from the queue');
     list.appendChild(row);
   }
 }
@@ -715,10 +829,10 @@ async function flushOutbox(peerCode) {
       el.className = 'file-item';
       el.innerHTML = `<div class="file-head"><span class="name">📤 ${escapeHtml(rec.path || rec.name)}</span><span class="meta">${fmtBytes(rec.size)} · queued ${fmtTime(rec.queuedAt)}</span></div>
         <div class="file-foot"><span class="st">Sending queued file… waiting for accept</span><span class="pct"></span></div>
-        <div class="bar"><div></div></div>
+        <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Sending queued ${escapeHtml(rec.name)}"><div></div></div>
         <div class="row-actions"></div>`;
       sendList.prepend(el);
-      addSendControls(el, rec.id);
+      addSendControls(el, rec.id, rec.name);
       const item = {
         id: rec.id, outboxId: rec.id, target: peerCode, file: blob, fileName: rec.name, path: rec.path, folder: rec.folder,
         preview: rec.preview, sha256: rec.sha256,
@@ -1136,8 +1250,10 @@ function renderFolderGroup(folder) {
   if (done > 0 && done === (g.count || done)) {
     const zipBtn = document.createElement('button');
     zipBtn.className = 'small'; zipBtn.textContent = 'Download folder as ZIP';
+    zipBtn.setAttribute('aria-label', 'Download folder ' + folder + ' as ZIP');
     zipBtn.addEventListener('click', async () => {
       try {
+        await ensureLib('lib/jszip.min.js');
         const zip = new JSZip();
         for (const f of g.files.values()) if (f.blob) zip.file(safeEntryPath(f.path || f.name), f.blob);
         const blob = await zip.generateAsync({ type: 'blob' });
@@ -1156,12 +1272,12 @@ function onFileMeta(meta, c) {
   el.className = 'file-item offer';
   const pathLabel = meta.path && meta.path !== meta.name ? meta.path : meta.name;
   el.innerHTML = `<div class="file-head"><span class="name">📥 ${escapeHtml(pathLabel)}</span><span class="meta">${fmtBytes(meta.size)}</span></div>
-    ${previewHtml(meta.preview)}
+    ${previewHtml(meta.preview, meta.name)}
     <div class="file-foot"><span class="st">Incoming file — preview above, then Accept to download</span><span class="pct"></span></div>
-    <div class="bar"><div></div></div>
+    <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Downloading ${escapeHtml(pathLabel)}"><div></div></div>
     <div style="margin-top:10px;display:flex;gap:8px">
-      <button class="small accept">Accept &amp; download</button>
-      <button class="small ghost decline">Decline</button>
+      <button class="small accept" aria-label="Accept and download ${escapeHtml(pathLabel)}">Accept &amp; download</button>
+      <button class="small ghost decline" aria-label="Decline ${escapeHtml(pathLabel)}">Decline</button>
     </div>`;
   recvList.prepend(el);
   const partial = partials.get(meta.id);
@@ -1169,7 +1285,8 @@ function onFileMeta(meta, c) {
     meta, chunks: partial ? partial.chunks : [], received: partial ? partial.received : 0,
     el, bar: el.querySelector('.bar > div'), barWrap: el.querySelector('.bar'),
     statusEl: el.querySelector('.st'), pctEl: el.querySelector('.pct'),
-    accepted: false, done: false, fromPeer: c ? c.peer : '', lastSaved: partial ? partial.received : 0
+    accepted: false, done: false, fromPeer: c ? c.peer : '', lastSaved: partial ? partial.received : 0,
+    _savedChunks: partial ? (partial.persistedChunks || 0) : 0, _savedBatches: partial ? (partial.batchesSaved || 0) : 0
   };
   if (partial) {
     rec.bar.style.width = Math.min(100, (rec.received / meta.size) * 100).toFixed(1) + '%';
@@ -1215,6 +1332,7 @@ function acceptFile(id) {
   const dec = rec.el.querySelector('.decline'); if (dec) dec.remove();
   const cancelBtn = document.createElement('button');
   cancelBtn.className = 'small danger'; cancelBtn.textContent = 'Cancel';
+  cancelBtn.setAttribute('aria-label', 'Cancel download of ' + rec.meta.name);
   cancelBtn.style.marginTop = '10px';
   cancelBtn.addEventListener('click', () => {
     if (rec.fromPeer) sendTo(rec.fromPeer, { type: 'file-cancel', id });
@@ -1246,9 +1364,7 @@ function onChunk(buf, c) {
   if (bytes.byteLength > remaining) bytes = bytes.slice(0, remaining);
   rec.chunks.push(bytes);
   rec.received += bytes.byteLength;
-  const pct = Math.min(100, (rec.received / rec.meta.size) * 100);
-  rec.bar.style.width = pct.toFixed(1) + '%';
-  rec.pctEl.textContent = pct.toFixed(0) + '% · ' + fmtBytes(rec.received) + ' / ' + fmtBytes(rec.meta.size);
+  paintProgress(rec, rec.received, rec.meta.size);
   if (rec.received - (rec.lastSaved || 0) >= 1024 * 1024) { rec.lastSaved = rec.received; savePartial(rec.meta.id); }
 }
 
@@ -1268,20 +1384,22 @@ async function onFileEnd(id, c) {
     verified = actual && actual.toLowerCase() === String(rec.meta.sha256).toLowerCase();
   }
   rec.bar.style.width = '100%';
+  if (rec.barWrap) rec.barWrap.setAttribute('aria-valuenow', '100');
   rec.barWrap.classList.add('done');
   rec.statusEl.textContent = 'Complete ✓ — downloaded' + (verified === true ? ' · checksum verified' : verified === false ? ' · ⚠ checksum mismatch — re-send it' : '');
   rec.pctEl.textContent = fmtBytes(rec.meta.size);
   const btn = document.createElement('button');
   btn.className = 'small'; btn.textContent = 'Save again'; btn.style.marginTop = '10px';
+  btn.setAttribute('aria-label', 'Save ' + rec.meta.name + ' again');
   btn.addEventListener('click', () => { const a = document.createElement('a'); a.href = url; a.download = safeDownloadName(rec.meta.name); a.click(); });
   rec.el.appendChild(btn);
   // In-place preview after download (feature 8)
   const prev = document.createElement('div');
   prev.className = 'preview';
   const mMime = typeof rec.meta.mime === 'string' ? rec.meta.mime : '';
-  if (mMime.startsWith('image/')) prev.innerHTML = `<img src="${url}" alt="received image">`;
-  else if (mMime.startsWith('video/')) prev.innerHTML = `<video controls src="${url}"></video>`;
-  else if (mMime.startsWith('audio/')) prev.innerHTML = `<audio controls src="${url}"></audio>`;
+  if (mMime.startsWith('image/')) prev.innerHTML = `<img src="${url}" alt="${escapeHtml(rec.meta.name)}">`;
+  else if (mMime.startsWith('video/')) prev.innerHTML = `<video controls aria-label="Received video: ${escapeHtml(rec.meta.name)}" src="${url}"></video>`;
+  else if (mMime.startsWith('audio/')) prev.innerHTML = `<audio controls aria-label="Received audio: ${escapeHtml(rec.meta.name)}" src="${url}"></audio>`;
   else if (mMime.startsWith('text/')) {
     try { const t = await blob.slice(0, 2000).text(); prev.innerHTML = `<pre>${escapeHtml(t)}</pre>`; } catch (e) {}
   }
@@ -1303,21 +1421,24 @@ async function onFileEnd(id, c) {
 }
 
 // ---------- Sending ----------
-function addSendControls(el, itemId) {
+function addSendControls(el, itemId, fileName) {
   const wrap = el.querySelector('.row-actions') || (() => { const d = document.createElement('div'); d.className = 'row-actions'; el.appendChild(d); return d; })();
   const pauseBtn = document.createElement('button');
   pauseBtn.className = 'small ghost'; pauseBtn.textContent = 'Pause';
+  pauseBtn.setAttribute('aria-label', 'Pause sending ' + (fileName || 'file'));
   pauseBtn.addEventListener('click', () => {
     const item = sendQueue.find((x) => x.id === itemId);
     if (!item) return;
     item.paused = !item.paused;
     pauseBtn.textContent = item.paused ? 'Resume' : 'Pause';
+    pauseBtn.setAttribute('aria-label', (item.paused ? 'Resume sending ' : 'Pause sending ') + (item.fileName || item.file.name));
     item.statusEl.textContent = item.paused ? 'Paused — tap Resume to continue' : 'Sending…';
     log((item.paused ? 'Paused ' : 'Resumed ') + (item.fileName || item.file.name));
     if (!item.paused) pumpSendQueue();
   });
   const cancelBtn = document.createElement('button');
   cancelBtn.className = 'small danger'; cancelBtn.textContent = 'Cancel';
+  cancelBtn.setAttribute('aria-label', 'Cancel sending ' + (fileName || 'file'));
   cancelBtn.addEventListener('click', async () => { await cancelSend(itemId, true); });
   wrap.appendChild(pauseBtn);
   wrap.appendChild(cancelBtn);
@@ -1428,10 +1549,10 @@ async function sendLive(entries, target) {
     const label = e.path && e.path !== f.name ? e.path : f.name;
     el.innerHTML = `<div class="file-head"><span class="name">📤 ${escapeHtml(label)}</span><span class="meta">${fmtBytes(f.size)}</span></div>
       <div class="file-foot"><span class="st">Hashing &amp; preparing…</span><span class="pct"></span></div>
-      <div class="bar"><div></div></div>
+      <div class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-label="Sending ${escapeHtml(label)}"><div></div></div>
       <div class="row-actions"></div>`;
     sendList.prepend(el);
-    addSendControls(el, id);
+    addSendControls(el, id, f.name);
     const item = {
       id, target, file: f, fileName: f.name, path: e.path || f.name, folder: e.folder || '',
       preview, sha256,
@@ -1514,11 +1635,9 @@ async function pumpSendQueue() {
       if (!cur || !cur.open) throw new Error('Connection lost');
       cur.send(buf);
       item.sent += buf.byteLength;
-      const pct = (item.sent / f.size) * 100;
-      item.bar.style.width = pct.toFixed(1) + '%';
       const elapsed = (Date.now() - start) / 1000;
       const speed = elapsed > 0 ? (item.sent - sessionSentStart) / elapsed : 0;
-      item.pctEl.textContent = `${pct.toFixed(0)}% · ${fmtBytes(item.sent)} / ${fmtBytes(f.size)} · ${fmtSpeed(speed)}`;
+      paintProgress(item, item.sent, f.size, ' · ' + fmtSpeed(speed));
       if (offset % (CHUNK * 20) === 0) await new Promise((r) => setTimeout(r, 0));
     }
     if (item.paused) { item.statusEl.textContent = 'Paused — tap Resume to continue'; return; }
@@ -1528,6 +1647,7 @@ async function pumpSendQueue() {
     if (!endConn || !endConn.open) throw new Error('Connection lost');
     endConn.send({ type: 'file-end', id: item.id });
     item.bar.style.width = '100%';
+    if (item.barWrap) item.barWrap.setAttribute('aria-valuenow', '100');
     item.barWrap.classList.add('done');
     item.statusEl.textContent = 'Sent ✓';
     item.pctEl.textContent = fmtBytes(f.size);
@@ -1638,7 +1758,11 @@ function addMessage(text, who) {
   const div = document.createElement('div');
   div.className = who;
   div.textContent = (who === 'me' ? 'You: ' : 'Them: ') + text;
-  $('messages').appendChild(div);
+  const list = $('messages');
+  list.appendChild(div);
+  // Same unbounded-panel cap as the activity log: a chatty peer (or a
+  // long session) must not grow this list without limit.
+  while (list.children && list.children.length > MAX_LOG_LINES) list.children[0].remove();
 }
 function sendText() {
   const v = $('msgInput').value.trim();
@@ -1654,14 +1778,34 @@ function sendText() {
 }
 
 // ---------- QR (feature 7) ----------
-function showQr() {
+const libPromises = {};
+// qrcode / JSZip / jsQR are only needed when the user actually shows
+// or scans a QR or downloads a folder ZIP, so they load on demand
+// instead of being downloaded and parsed on every tab open (375 KB
+// combined; jsQR alone is an unminified 257 KB).
+function ensureLib(src) {
+  if (!libPromises[src]) {
+    libPromises[src] = new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = () => resolve();
+      s.onerror = () => reject(new Error('Could not load ' + src));
+      document.head.appendChild(s);
+    });
+  }
+  return libPromises[src];
+}
+async function showQr() {
   try {
+    await ensureLib('lib/qrcode.min.js');
     const box = $('qrBox');
     const payload = 'leoshare://' + myId + (myDisplayName ? '?name=' + encodeURIComponent(myDisplayName) : '');
     const qr = qrcode(0, 'M');
     qr.addData(payload);
     qr.make();
     box.innerHTML = qr.createImgTag(5, 8);
+    const qrImg = box.querySelector('img');
+    if (qrImg) qrImg.alt = 'LeoShare QR code for ' + myId;
     box.style.display = 'block';
     $('qrHint').style.display = 'block';
     $('qrHint').textContent = 'Point the other device’s camera at this QR, or scan their QR with “Scan QR” — it fills in their code. QR contains: ' + payload;
@@ -1671,6 +1815,7 @@ function showQr() {
 async function startScan() {
   if (scanStream) return; // already scanning — a second click would leak a stream
   try {
+    await ensureLib('lib/jsqr.js');
     const video = $('scanVideo');
     scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
     video.srcObject = scanStream;
@@ -1679,9 +1824,14 @@ async function startScan() {
     $('scanActions').style.display = 'flex';
     const canvas = document.createElement('canvas');
     scanTimer = setInterval(() => {
-      if (!video.videoWidth) return;
-      canvas.width = video.videoWidth; canvas.height = video.videoHeight;
-      const ctx = canvas.getContext('2d');
+      if (!video.videoWidth || document.hidden) return;
+      // Decode at <=640px on the long side: a full 1080p frame is 9x
+      // the pixels of a 640-wide frame to copy + jsQR every 300 ms,
+      // for the same screen-displayed QR code.
+      const scale = Math.min(1, 640 / Math.max(video.videoWidth, video.videoHeight));
+      canvas.width = Math.max(1, Math.round(video.videoWidth * scale));
+      canvas.height = Math.max(1, Math.round(video.videoHeight * scale));
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
       ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
       const img = ctx.getImageData(0, 0, canvas.width, canvas.height);
       const code = jsQR(img.data, img.width, img.height);
@@ -1695,7 +1845,7 @@ async function startScan() {
         }
       }
     }, 300);
-  } catch (e) { stopScan(); alert('Camera scan needs camera permission — allow it, or type the code instead. (' + e.message + ')'); }
+  } catch (e) { stopScan(); alert('Could not start QR scanning — allow camera permission, or type the code instead. (' + e.message + ')'); }
 }
 function stopScan() {
   if (scanTimer) { clearInterval(scanTimer); scanTimer = null; }
@@ -1823,6 +1973,9 @@ document.addEventListener('DOMContentLoaded', () => {
   $('chooseFilesBtn').addEventListener('click', () => fi.click());
   $('chooseFolderBtn').addEventListener('click', () => fo.click());
   dz.addEventListener('click', () => fi.click());
+  // The drop zone is focusable (tabindex/role in transfer.html), so
+  // Enter/Space must activate it like a click for keyboard users.
+  dz.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fi.click(); } });
   fi.addEventListener('change', async () => {
     if (fi.files.length) {
       const entries = [...fi.files].map((f) => ({ file: f, path: f.name, folder: '' }));

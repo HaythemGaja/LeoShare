@@ -19,7 +19,8 @@
   #openBtn:hover { background: #0369a1; }
   #copyBtn { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; flex: 0 0 86px; }
   #copyBtn:hover { background: #334155; }
-  .note { font-size: 11px; color: #64748b; margin-top: 12px; line-height: 1.5; text-align: center; }
+  button:focus-visible { outline: 2px solid #38bdf8; outline-offset: 2px; }
+  .note { font-size: 11px; color: #94a3b8; margin-top: 12px; line-height: 1.5; text-align: center; }
   #status { font-size: 12px; color: #38bdf8; text-align: center; margin-top: 8px; min-height: 16px; }
 </style>
 </head>
@@ -34,7 +35,7 @@
     <button id="openBtn">Open LeoShare</button>
     <button id="copyBtn">Copy code</button>
   </div>
-  <div id="status"></div>
+  <div id="status" aria-live="polite"></div>
   <div id="counts" style="font-size:12px;color:#94a3b8;text-align:center;margin-top:4px;min-height:16px"></div>
   <p class="note">Install this extension on both devices.<br>Enter the other device's code to connect, then send.</p>
   <script src="popup.js"></script>
